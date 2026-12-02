@@ -1,35 +1,152 @@
-"""文档接入：解析 -> 分块 -> 二元组 -> 向量化 -> 入库。
 
-三个决定检索质量的地方，别改：
-1. **按语义边界切**：法律文本按"第 X 条"切，Markdown 按标题切，跨块不切断一条
-2. **每个 chunk 必须带 page_no 和 section_path**：没有它们，引用溯源就是假的
-3. **中文用二元组做关键词检索**：PG 自带的 simple 分词器不认中文，整句会被当成一个词
+"""文档接入：解析（PDF/DOCX/MD/TXT）-> 清洗 -> 语义+递归分块 -> 二元组 -> 向量化 -> 入库。
+
+核心设计：
+1. 兼容真实法规 PDF（PyMuPDF 去页眉页脚、去中文幽灵空格、跨页条款自动缝合且保留起始页码）
+2. 兼容规范 Markdown / DOCX（维护多级章节路径栈，不劈断 Markdown 表格与代码块）
+3. 语义优先 + 递归兜底：优先按"第X条"/小节整块切分，超过 800 字按段落/表行/句子递归切分并保留 100 字重叠
+4. 关键词检索工具：提供中文二元组分词、阿拉伯/中文条号双向扩展与安全 OR-tsquery 构造
 """
+
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 import hashlib
-import re
-import uuid
 from pathlib import Path
+import re
 
-import fitz  # PyMuPDF
+import pymupdf
 from docx import Document as DocxDocument
+from docx.table import Table
+from docx.text.paragraph import Paragraph
 
 from app.config import settings
 from app.db import pool
 from app.llm import embed_with_ollama
 
-CHUNK_SIZE = 480          # 目标字符数
-CHUNK_OVERLAP = 80        # 相邻块重叠
+CHUNK_SIZE = 800          # 目标字符数(单块目标上限)
+CHUNK_OVERLAP = 100        # 相邻块重叠字符快
 MAX_CHARS_PER_REQUEST = 6000
 
-ARTICLE_RE = re.compile(r"^第[一二三四五六七八九十百零〇\d]+条")
-HEADING_RE = re.compile(r"^(#{1,6})\s+(.+)$")
 
 
 # ---------------------------------------------------------------
-# 文本处理
+# 结构与清洗正则
+# ---------------------------------------------------------------
+MD_HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*$")
+MD_HR_RE = re.compile(r"^[-*_]{3,}\s*$")
+WORD_HEADING_RE = re.compile(r"^(?:heading|标题)\s*(\d+)?", re.IGNORECASE)
+
+# 法律、法规、规章、司法解释自动等条文的开头，中文/阿拉伯数字都支持（用于PDF\DOCX 无markdown标记自动构建层次结构）
+
+PART_RE = re.compile(r"^第[一二三四五六七八九十百零〇\d]+编(?:\s|$|：|:)")
+CHAPTER_RE = re.compile(r"^第[一二三四五六七八九十百零〇\d]+章(?:\s|$|：|:)")
+SECTION_RE = re.compile(r"^第[一二三四五六七八九十百零〇\d]+节(?:\s|$|：|:)")
+ARTICLE_RE = re.compile(r"^(第[一二三四五六七八九十百零〇\d]+条)(.*)$")
+LIST_ITEM_RE = re.compile(
+    r"^(?:[-*+]\s+|\d+[.、)）]\s*|[（(][一二三四五六七八九十\d]+[)）]\s*|[一二三四五六七八九十]+、)"
+)
+
+# 页码噪点正则
+PAGE_NO_PATTERNS = [
+    re.compile(r"^[-—–·\s]*\d{1,5}[-—–·\s]*$"),
+    re.compile(r"^第\s*\d{1,5}\s*页(?:\s*[/／]\s*共?\s*\d{1,5}\s*页?)?$"),
+    re.compile(r"^\d{1,5}\s*[/／]\s*\d{1,5}$"),
+    re.compile(r"^page\s+\d{1,5}(?:\s+of\s+\d{1,5})?$", re.IGNORECASE),
+]
+
+# 中文幽灵空格规整（只消汉字/中文标点间空格，保留英文单词间空格）
+_CJK = r"\u4e00-\u9fff"
+_CJK_PUNCT = r"，。、；：！？（）《》“”‘’【】—"
+_CJK_SPACE_RE = re.compile(rf"(?<=[{_CJK}{_CJK_PUNCT}])[\t ]+(?=[{_CJK}{_CJK_PUNCT}])")
+_ART_NUM_SPACE_L = re.compile(r"(?<=第)[\t ]+(?=[\d一二三四五六七八九十百零〇])")
+_ART_NUM_SPACE_R = re.compile(r"(?<=[\d一二三四五六七八九十百零〇])[\t ]+(?=[编章节条款项])")
+_END_PUNCT_RE = re.compile(r"[。！？；：.!?;:）」》\"'】]$")
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[。！？；.!?;])\s*")
+
+
+# 自然语言提问常见虚词（构造 OR 查询前剔除，减少噪声召回）
+_QUERY_FILLER_RE = re.compile(
+    r"(请问一下|请问|告诉我|帮我查一下|帮我|怎么规定(?:的)?|是怎么|怎么样|怎么|是什么|什么|如何|哪些|有没有|是否|可以吗|吗|呢|吧|啊|呀)"
+)
+
+
+# ---------------------------------------------------------------
+# 阿拉伯数字 <-> 中文条号双向转换（支持 1 ~ 9999）
+# ---------------------------------------------------------------
+_CN_DIGITS = "零一二三四五六七八九"
+_CN_CHAR_TO_NUM = {
+    "零": 0, "〇": 0, "一": 1, "二": 2, "三": 3, "四": 4,
+    "五": 5, "六": 6, "七": 7, "八": 8, "九": 9,
+}
+_CN_UNIT = {"十": 10, "百": 100, "千": 1000}
+
+
+def int_to_cn(n: int) -> str:
+    """阿拉伯数字转中文条号（1~9999）"""
+    if not (1 <= n <= 9999):
+        raise ValueError("只支持 1~9999 的整数")
+    if n < 10:
+        return _CN_DIGITS[n]
+    parts = []
+    for unit, char in zip([1000, 100, 10], "千百十"):
+        digit, n = divmod(n, unit)
+        if digit:
+            parts.append(_CN_DIGITS[digit] + char)
+        elif parts and parts[-1] != "零":
+            parts.append("零")
+    if n:
+        parts.append(_CN_DIGITS[n])
+    return "".join(parts).rstrip("零").replace("一十", "十")
+
+def cn_to_int(s: str) -> int:
+    """中文条号转阿拉伯数字（1~9999）"""
+    if not s:
+        raise ValueError("空字符串无法转换")
+    total = 0
+    unit = 1
+    num = 0
+    for char in reversed(s):
+        if char in _CN_UNIT:
+            unit = _CN_UNIT[char]
+            if num == 0:
+                num = 1
+            total += num * unit
+            num = 0
+        elif char in _CN_CHAR_TO_NUM:
+            num = _CN_CHAR_TO_NUM[char]
+        else:
+            raise ValueError(f"无法识别的中文数字字符：{char}")
+    total += num * unit
+    return total if 1 <= total <= 9999 else ValueError("转换结果不在 1~9999 范围内")
+
+
+def expand_article_refs(text: str) -> str:
+    """把文本中的中文/阿拉伯条号引用扩展成双向形式，便于检索。
+
+    "第 3 条" -> "第 3 条 第三条"
+    "第三条" -> "第三条 第 3 条"
+    """
+    def repl(match: re.Match) -> str:
+        full, num = match.group(1), match.group(2)
+        try:
+            if re.match(r"\d+", num):
+                cn_num = int_to_cn(int(num))
+                return f"{full} {full.replace(num, cn_num)}"
+            else:
+                ar_num = str(cn_to_int(num))
+                return f"{full} {full.replace(num, ar_num)}"
+        except ValueError:
+            return full
+
+    return ARTICLE_RE.sub(repl, text)
+
+
+
+
+# ---------------------------------------------------------------
+# 分词与 PostgreSQL tsquery 构造
 # ---------------------------------------------------------------
 def to_bigram(text: str) -> str:
     """把中文切成二元组，英文/数字按词保留。
@@ -38,7 +155,8 @@ def to_bigram(text: str) -> str:
     这样 tsvector('simple') 才能建出有效的倒排索引。
     """
     out: list[str] = []
-    for token in re.findall(r"[\u4e00-\u9fff]+|[A-Za-z0-9_.\-]+", text):
+    # \d+\.\d+ 保留折扣率等小数（如 0.25）；其余英文/数字按词切分
+    for token in re.findall(r"[\u4e00-\u9fff]+|\d+\.\d+|[A-Za-z0-9]+", text):
         if re.match(r"[\u4e00-\u9fff]", token):
             if len(token) == 1:
                 out.append(token)
@@ -49,47 +167,434 @@ def to_bigram(text: str) -> str:
     return " ".join(out)
 
 
-def _blocks_from_text(text: str, page_no: int | None = None) -> list[dict]:
-    """把文本切成 (标题路径, 页, 段落) 的块序列。"""
-    blocks: list[dict] = []
-    section = ""
-    for raw in text.split("\n"):
-        line = raw.strip()
-        if not line:
+def build_tsquery(query: str, max_terms: int = 64) -> str:
+    """为自然语言查询构造安全的 OR tsquery，配合 ts_rank 实现高召回排序。"""
+    expanded = expand_article_refs(query)
+    cleaned = _QUERY_FILLER_RE.sub(" ", expanded)
+    bigram_str = to_bigram(cleaned) or to_bigram(expanded)
+    if not bigram_str.strip():
+        return ""
+
+    # 去重保序，并二次兜底确保不含任何 PostgreSQL tsquery 特殊符号
+    safe_terms: list[str] = []
+    seen: set[str] = set()
+    for term in bigram_str.split():
+        if term in seen:
             continue
-        if m := HEADING_RE.match(line):
-            section = m.group(2).strip()
-            blocks.append({"section": section, "page": page_no, "text": line})
-            continue
-        blocks.append({"section": section, "page": page_no, "text": line})
-    return blocks
+        if re.fullmatch(r"[\u4e00-\u9fff]+|\d+\.\d+|[a-z0-9]+", term):
+            seen.add(term)
+            safe_terms.append(term)
+            if len(safe_terms) >= max_terms:
+                break
+    return " | ".join(safe_terms)
 
 
+# ---------------------------------------------------------------
+# 文本清洗工具
+# ---------------------------------------------------------------
+
+def clean_pdf_line(line: str) -> str:
+    """清洗 PDF 文本行：去页码噪点、去中文幽灵空格、去条号间多余空格。"""
+    line = line.replace("\u00a0", " ").replace("\u3000", " ").replace("\u200b", "")
+    line = line.strip()
+    if any(pat.match(line) for pat in PAGE_NO_PATTERNS):
+        return ""
+    line = _CJK_SPACE_RE.sub("", line)
+    line = _ART_NUM_SPACE_L.sub("", line)
+    line = _ART_NUM_SPACE_R.sub("", line)
+    line = re.sub(r"[\t ]{2,}", " ", line)
+    return line
+
+def _is_page_noise(line: str) -> bool:
+    """判断 PDF 文本行是否为页码噪点。"""
+    line = line.strip()
+    if not line:
+        return True
+    if any(pat.match(line) for pat in PAGE_NO_PATTERNS):
+        return True
+    return False
+
+
+def _normalize_for_hf(line: str) -> str:
+    """将数字替换为 #，用于跨页检测动态页眉/页脚（如 '第 5 页'）。"""
+    return re.sub(r"\d+", "#", line).strip()
+
+
+def _legal_heading_info(line: str) -> tuple[int, str] | None:
+    """识别无 Markdown 标记的法律/制度层级标题，返回 (level, title)。"""
+    if PART_RE.match(line) and len(line) <= 60:
+        return 1, line
+    if CHAPTER_RE.match(line) and len(line) <= 60:
+        return 2, line
+    if SECTION_RE.match(line) and len(line) <= 60:
+        return 3, line
+    if m := ARTICLE_RE.match(line):
+        # 法律正文常为 "第二十五条 劳动者..."，section 标题取 "第二十五条"（若整行很短则取整行）
+        art_no = m.group(1)
+        rest = m.group(2).strip()
+        if rest and len(line) <= 24 and not _END_PUNCT_RE.search(line):
+            return 4, f"{art_no} {rest}"
+        return 4, art_no
+    return None
+
+
+def _format_section_path(stack: dict[int, str]) -> str:
+    """拼接层级路径。Markdown 一级文档标题（level 0）仅在无子层级时保留。"""
+    if not stack:
+        return ""
+    deeper = [(lvl, title) for lvl, title in sorted(stack.items()) if lvl > 0]
+    if deeper:
+        return " > ".join(title for _, title in deeper)
+    return stack.get(0, "")
+
+
+def _update_stack(stack: dict[int, str], level: int, title: str) -> str:
+    for k in [k for k in stack if k >= level]:
+        del stack[k]
+    stack[level] = title
+    return _format_section_path(stack)
+
+
+
+
+# ---------------------------------------------------------------
+# 多格式解析（PDF / DOCX / Markdown / TXT）
+# ---------------------------------------------------------------
 def parse_pdf(path: Path) -> list[dict]:
-    blocks: list[dict] = []
-    with fitz.open(path) as doc:
-        for i, page in enumerate(doc, start=1):
-            blocks.extend(_blocks_from_text(page.get_text("text"), page_no=i))
-    return blocks
+    """用 PyMuPDF 提取每页文本，去除页眉页脚与中文幽灵空格，并跨页缝合断行。"""
+    raw_pages: list[tuple[int, float, list[tuple[float, float, str]]]] = []
+
+    with pymupdf.open(path) as doc:
+        for page_idx, page in enumerate(doc, start=1):
+            page_h = float(page.rect.height) or 1.0
+            # get_text("blocks") 返回 (x0, y0, x1, y1, text, block_no, block_type)
+            raw_blocks = [
+                b for b in page.get_text("blocks")
+                if b[6] == 0 and str(b[4]).strip()
+            ]
+            raw_blocks.sort(key=lambda b: (round(b[1], 1), round(b[0], 1)))
+
+            page_lines: list[tuple[float, float, str]] = []
+            for b in raw_blocks:
+                y0, y1, text = float(b[1]), float(b[3]), str(b[4])
+                for raw_line in text.splitlines():
+                    cleaned = clean_pdf_line(raw_line)
+                    if cleaned:
+                        page_lines.append((y0, y1, cleaned))
+            raw_pages.append((page_idx, page_h, page_lines))
+
+    # 1. 跨页统计页首（前 10%）/ 页尾（后 10%）高频重复文本，识别真实页眉页脚
+    num_pages = len(raw_pages)
+    hf_counter: Counter[str] = Counter()
+    if num_pages >= 3:
+        for _, page_h, lines in raw_pages:
+            seen_on_page: set[str] = set()
+            for y0, y1, line in lines:
+                if y0 < page_h * 0.10 or y1 > page_h * 0.90:
+                    norm = _normalize_for_hf(line)
+                    if norm and len(norm) <= 60:
+                        seen_on_page.add(norm)
+            hf_counter.update(seen_on_page)
+    hf_threshold = max(2, int(num_pages * 0.4))
+    repeated_hf = {k for k, v in hf_counter.items() if v >= hf_threshold}
+
+    # 2. 过滤页眉页脚与页码，保留 (line, page_no) 序列
+    clean_stream: list[tuple[str, int]] = []
+    for page_no, page_h, lines in raw_pages:
+        for y0, y1, line in lines:
+            in_margin = y0 < page_h * 0.10 or y1 > page_h * 0.90
+            if _is_page_noise(line):
+                continue
+            if in_margin and _normalize_for_hf(line) in repeated_hf:
+                continue
+            clean_stream.append((line, page_no))
+
+    # 3. 缝合 PDF 硬换行（包括跨页断句），保留段落起始 page_no
+    merged: list[tuple[str, int]] = []
+    for line, page_no in clean_stream:
+        is_structural = (
+            _legal_heading_info(line) is not None
+            or bool(MD_HEADING_RE.match(line))
+            or bool(LIST_ITEM_RE.match(line))
+        )
+        if not merged or is_structural:
+            merged.append((line, page_no))
+            continue
+
+        prev_text, prev_page = merged[-1]
+        prev_heading = _legal_heading_info(prev_text)
+        # 上一行是纯编/章/节标题，或已以句末标点结尾 -> 另起一段
+        prev_is_pure_header = (
+            (prev_heading is not None and prev_heading[0] <= 3)
+            or bool(MD_HEADING_RE.match(prev_text))
+        )
+        if prev_is_pure_header or _END_PUNCT_RE.search(prev_text):
+            merged.append((line, page_no))
+        else:
+            # 中文直接拼接，英文之间补一个空格
+            sep = " " if (prev_text[-1].isascii() and line[0].isascii()) else ""
+            merged[-1] = (f"{prev_text}{sep}{line}", prev_page)
+
+    # 4. 构建带完整层级路径的语义块列表
+    return _build_blocks_from_paragraphs(merged)
+
+
+def _docx_table_to_markdown(table: Table) -> str:
+    """将 Word 表格转为标准 Markdown 表格，避免字段关系丢失。"""
+    rows_text: list[list[str]] = []
+    for row in table.rows:
+        cells = [re.sub(r"\s+", " ", cell.text).strip() for cell in row.cells]
+        if any(cells):
+            rows_text.append(cells)
+    if not rows_text:
+        return ""
+    col_count = max(len(r) for r in rows_text)
+    padded = [r + [""] * (col_count - len(r)) for r in rows_text]
+    lines = [
+        "| " + " | ".join(padded[0]) + " |",
+        "| " + " | ".join(["---"] * col_count) + " |",
+    ]
+    for r in padded[1:]:
+        lines.append("| " + " | ".join(r) + " |")
+    return "\n".join(lines)
 
 
 def parse_docx(path: Path) -> list[dict]:
+    """按原文顺序提取 DOCX 段落与表格，并维护标题层级路径。"""
     doc = DocxDocument(str(path))
     blocks: list[dict] = []
-    section = ""
-    for para in doc.paragraphs:
-        text = para.text.strip()
-        if not text:
-            continue
-        style = (para.style.name or "").lower()
-        if style.startswith("heading") or style.startswith("标题"):
-            section = text
-        blocks.append({"section": section, "page": None, "text": text})
+    stack: dict[int, str] = {}
+
+    for child in doc.element.body.iterchildren():
+        tag = child.tag
+        if tag.endswith("}p"):
+            para = Paragraph(child, doc)
+            text = re.sub(r"\s+", " ", para.text).strip()
+            if not text:
+                continue
+
+            style_name = (para.style.name or "").strip() if para.style else ""
+            hm = WORD_HEADING_RE.match(style_name)
+            if hm:
+                raw_lvl = int(hm.group(1)) if hm.group(1) else 2
+                lvl = max(0, raw_lvl - 1)  # Heading 1 -> 0, Heading 2 -> 1 ...
+                sec_path = _update_stack(stack, lvl, text)
+                blocks.append({
+                    "kind": "heading",
+                    "level": lvl,
+                    "is_unit_start": lvl >= 2 or bool(ARTICLE_RE.match(text)),
+                    "section_path": sec_path,
+                    "page": None,
+                    "text": text,
+                })
+                continue
+
+            legal = _legal_heading_info(text)
+            if legal is not None:
+                lvl, title = legal
+                sec_path = _update_stack(stack, lvl, title)
+                blocks.append({
+                    "kind": "article" if lvl == 4 else "heading",
+                    "level": lvl,
+                    "is_unit_start": lvl == 4,
+                    "section_path": sec_path,
+                    "page": None,
+                    "text": text,
+                })
+                continue
+
+            blocks.append({
+                "kind": "paragraph",
+                "level": 99,
+                "is_unit_start": False,
+                "section_path": _format_section_path(stack),
+                "page": None,
+                "text": text,
+            })
+
+        elif tag.endswith("}tbl"):
+            md_table = _docx_table_to_markdown(Table(child, doc))
+            if md_table:
+                blocks.append({
+                    "kind": "table",
+                    "level": 99,
+                    "is_unit_start": False,
+                    "section_path": _format_section_path(stack),
+                    "page": None,
+                    "text": md_table,
+                })
+
     return blocks
 
 
 def parse_plain(path: Path) -> list[dict]:
-    return _blocks_from_text(path.read_text(encoding="utf-8", errors="ignore"))
+    """解析 Markdown / TXT，保留标题栈，并将表格和围栏代码块识别为不可劈断的原子块。"""
+    raw_text = path.read_text(encoding="utf-8", errors="ignore")
+    return _parse_markdown_text(raw_text, page_no=None)
+
+
+def _parse_markdown_text(text: str, page_no: int | None = None) -> list[dict]:
+    blocks: list[dict] = []
+    stack: dict[int, str] = {}
+    lines = text.splitlines()
+    i = 0
+    n = len(lines)
+
+    while i < n:
+        raw = lines[i]
+        line = raw.strip()
+
+        # 空行与分隔线直接跳过
+        if not line or MD_HR_RE.match(line):
+            i += 1
+            continue
+
+        # 1. 围栏代码块（原子块）
+        if line.startswith("```"):
+            code_lines = [raw.rstrip()]
+            i += 1
+            while i < n:
+                code_lines.append(lines[i].rstrip())
+                if lines[i].strip().startswith("```"):
+                    i += 1
+                    break
+                i += 1
+            blocks.append({
+                "kind": "code",
+                "level": 99,
+                "is_unit_start": False,
+                "section_path": _format_section_path(stack),
+                "page": page_no,
+                "text": "\n".join(code_lines).strip(),
+            })
+            continue
+
+        # 2. Markdown 表格（原子块，不按单行拆散）
+        if line.startswith("|") and line.endswith("|"):
+            table_lines = [line]
+            i += 1
+            while i < n:
+                nxt = lines[i].strip()
+                if nxt.startswith("|") and nxt.endswith("|"):
+                    table_lines.append(nxt)
+                    i += 1
+                else:
+                    break
+            blocks.append({
+                "kind": "table",
+                "level": 99,
+                "is_unit_start": False,
+                "section_path": _format_section_path(stack),
+                "page": page_no,
+                "text": "\n".join(table_lines),
+            })
+            continue
+
+        # 3. Markdown 标题（# -> level 0，## -> level 1，### -> level 2 ...）
+        if m := MD_HEADING_RE.match(line):
+            lvl = len(m.group(1)) - 1
+            title = m.group(2).strip()
+            sec_path = _update_stack(stack, lvl, title)
+            # ### 或带 "第X条" 的标题作为独立语义单元起点
+            is_unit_start = lvl >= 2 or bool(ARTICLE_RE.match(title))
+            blocks.append({
+                "kind": "article" if is_unit_start else "heading",
+                "level": lvl,
+                "is_unit_start": is_unit_start,
+                "section_path": sec_path,
+                "page": page_no,
+                "text": line,
+            })
+            i += 1
+            continue
+
+        # 4. 纯文本中的法律编/章/节/条（兼容 .txt 法规文件）
+        if legal := _legal_heading_info(line):
+            lvl, title = legal
+            sec_path = _update_stack(stack, lvl, title)
+            blocks.append({
+                "kind": "article" if lvl == 4 else "heading",
+                "level": lvl,
+                "is_unit_start": lvl == 4,
+                "section_path": sec_path,
+                "page": page_no,
+                "text": line,
+            })
+            i += 1
+            continue
+
+        # 5. 普通段落 / 引用 / 列表块（聚合到下一个空行或结构块前）
+        para_lines = [line]
+        i += 1
+        while i < n:
+            nxt = lines[i].strip()
+            if (
+                not nxt
+                or MD_HR_RE.match(nxt)
+                or nxt.startswith("```")
+                or (nxt.startswith("|") and nxt.endswith("|"))
+                or MD_HEADING_RE.match(nxt)
+                or _legal_heading_info(nxt) is not None
+            ):
+                break
+            para_lines.append(nxt)
+            i += 1
+        blocks.append({
+            "kind": "paragraph",
+            "level": 99,
+            "is_unit_start": False,
+            "section_path": _format_section_path(stack),
+            "page": page_no,
+            "text": "\n".join(para_lines),
+        })
+
+    return blocks
+
+
+def _build_blocks_from_paragraphs(paragraphs: list[tuple[str, int]]) -> list[dict]:
+    """将 PDF 缝合后的 (段落文本, 起始页码) 序列转化为带层级路径的块序列。"""
+    blocks: list[dict] = []
+    stack: dict[int, str] = {}
+
+    for text, page_no in paragraphs:
+        if m := MD_HEADING_RE.match(text):
+            lvl = len(m.group(1)) - 1
+            title = m.group(2).strip()
+            sec_path = _update_stack(stack, lvl, title)
+            is_unit_start = lvl >= 2 or bool(ARTICLE_RE.match(title))
+            blocks.append({
+                "kind": "article" if is_unit_start else "heading",
+                "level": lvl,
+                "is_unit_start": is_unit_start,
+                "section_path": sec_path,
+                "page": page_no,
+                "text": text,
+            })
+            continue
+
+        if legal := _legal_heading_info(text):
+            lvl, title = legal
+            sec_path = _update_stack(stack, lvl, title)
+            blocks.append({
+                "kind": "article" if lvl == 4 else "heading",
+                "level": lvl,
+                "is_unit_start": lvl == 4,
+                "section_path": sec_path,
+                "page": page_no,
+                "text": text,
+            })
+            continue
+
+        blocks.append({
+            "kind": "paragraph",
+            "level": 99,
+            "is_unit_start": False,
+            "section_path": _format_section_path(stack),
+            "page": page_no,
+            "text": text,
+        })
+
+    return blocks
 
 
 def parse(path: Path) -> list[dict]:
@@ -103,57 +608,230 @@ def parse(path: Path) -> list[dict]:
     raise ValueError(f"暂不支持的文件类型：{suffix}")
 
 
-def chunk_blocks(blocks: list[dict]) -> list[dict]:
-    """按语义边界合并成目标长度的块。法律条文整条不切，超过上限才硬切。"""
-    chunks: list[dict] = []
+# ---------------------------------------------------------------
+# 语义优先 + 递归兜底分块器（保护表格 & 精准维护页码/路径）
+# ---------------------------------------------------------------
+def _split_markdown_table(table_text: str, max_len: int) -> list[str]:
+    """若单张 Markdown 表格超长，按行切分并在每个子表顶部自动补全表头。"""
+    lines = table_text.splitlines()
+    if len(lines) <= 3 or len(table_text) <= max_len:
+        return [table_text]
+
+    header = lines[:2]
+    header_str = "\n".join(header)
+    parts: list[str] = []
+    cur_rows = list(header)
+    cur_len = len(header_str)
+
+    for row in lines[2:]:
+        if cur_len + len(row) + 1 > max_len and len(cur_rows) > 2:
+            parts.append("\n".join(cur_rows))
+            cur_rows = list(header)
+            cur_len = len(header_str)
+        cur_rows.append(row)
+        cur_len += len(row) + 1
+
+    if len(cur_rows) > 2:
+        parts.append("\n".join(cur_rows))
+    return parts or [table_text]
+
+
+def _recursive_split_text(text: str, max_len: int, overlap: int) -> list[str]:
+    """对超长段落按 换行 -> 句末标点 -> 定长窗口 逐级递归切分。"""
+    if len(text) <= max_len:
+        return [text]
+
+    # 1. 优先按内部换行切
+    lines = [ln for ln in text.splitlines() if ln.strip()]
+    if len(lines) > 1:
+        return _pack_pieces(lines, sep="\n", max_len=max_len, overlap=overlap)
+
+    # 2. 按中英文句末标点切
+    sentences = [s.strip() for s in _SENTENCE_SPLIT_RE.split(text) if s.strip()]
+    if len(sentences) > 1:
+        return _pack_pieces(sentences, sep="", max_len=max_len, overlap=overlap)
+
+    # 3. 极端无标点长串，按定长窗口兜底切
+    step = max(1, max_len - overlap)
+    return [text[i : i + max_len] for i in range(0, len(text), step)]
+
+
+def _pack_pieces(pieces: list[str], sep: str, max_len: int, overlap: int) -> list[str]:
+    """将细粒度片段打包为 <= max_len 的子块，块间保留 overlap 字符重叠。"""
+    # 若单个片段本身仍超长，继续向下递归拆解
+    normalized: list[str] = []
+    for p in pieces:
+        if len(p) > max_len:
+            step = max(1, max_len - overlap)
+            normalized.extend(p[i : i + max_len] for i in range(0, len(p), step))
+        else:
+            normalized.append(p)
+
+    result: list[str] = []
     buf: list[str] = []
     buf_len = 0
-    cur_section = ""
-    cur_page: int | None = None
 
-    def flush() -> None:
-        nonlocal buf, buf_len
-        if not buf:
-            return
-        text = "\n".join(buf).strip()
-        if text:
-            chunks.append(
-                {"content": text, "page_no": cur_page, "section_path": cur_section}
-            )
-        buf, buf_len = [], 0
+    for piece in normalized:
+        add_len = len(piece) + (len(sep) if buf else 0)
+        if buf and buf_len + add_len > max_len:
+            chunk_text = sep.join(buf).strip()
+            result.append(chunk_text)
+            tail = chunk_text[-overlap:].strip() if overlap > 0 else ""
+            if tail and len(tail) + len(piece) + len(sep) <= max_len:
+                buf = [tail, piece]
+                buf_len = len(tail) + len(sep) + len(piece)
+            else:
+                buf = [piece]
+                buf_len = len(piece)
+        else:
+            buf.append(piece)
+            buf_len += add_len
 
-    for block in blocks:
-        text = block["text"]
-        # 新的一"条"或新标题：能放下就放下，放不下就先收口
-        is_boundary = bool(ARTICLE_RE.match(text)) or text.startswith("#")
-        if is_boundary and buf_len >= CHUNK_SIZE * 0.6:
-            flush()
+    if buf:
+        result.append(sep.join(buf).strip())
+    return result
 
-        if buf_len + len(text) > CHUNK_SIZE and buf:
-            flush()
-            # 重叠：把上一块尾部 80 字带进来，避免答案正好跨在接缝上
-            if chunks:
-                tail = chunks[-1]["content"][-CHUNK_OVERLAP:]
-                if tail:
-                    buf.append(tail)
-                    buf_len = len(tail)
 
-        if not buf:
-            cur_section = block["section"]
-            cur_page = block["page"]
-        buf.append(text)
-        buf_len += len(text) + 1
+def chunk_blocks(
+    blocks: list[dict],
+    chunk_size: int = CHUNK_SIZE,
+    chunk_overlap: int = CHUNK_OVERLAP,
+) -> list[dict]:
+    """两阶段分块：
+    Stage 1: 按语义边界（第X条 / ###小节 / 章切换）聚合成完整语义单元，不生成孤立空标题块。
+    Stage 2: 单元 <= 800 字整条输出；> 800 字按段落/表行/句子递归切分，块首注入完整章节路径。
+    """
+    # Stage 1: 聚合语义单元
+    units: list[dict] = []
+    cur_unit: dict | None = None
 
-        if buf_len >= CHUNK_SIZE * 1.6:   # 单条超长，硬切
-            flush()
+    def close_unit() -> None:
+        nonlocal cur_unit
+        if cur_unit and cur_unit["elements"]:
+            units.append(cur_unit)
+        cur_unit = None
 
-    flush()
+    for blk in blocks:
+        kind = blk["kind"]
+        sec_path = blk["section_path"]
+
+        # 纯上位章/节标题（如 "## 第二章 预警分级"）只更新路径，不单独生成空壳块
+        if kind == "heading" and not blk["is_unit_start"]:
+            close_unit()
+            continue
+
+        # 遇到新条款 / 新小节，开启新的语义单元
+        if blk["is_unit_start"]:
+            close_unit()
+            cur_unit = {
+                "section_path": sec_path,
+                "page_no": blk["page"],
+                "elements": [blk],
+            }
+            continue
+
+        # 正文、表格、代码块归属当前语义单元（若前面没有条款头，如文首说明/序言，则自动建单元）
+        if cur_unit is None:
+            cur_unit = {
+                "section_path": sec_path,
+                "page_no": blk["page"],
+                "elements": [blk],
+            }
+        else:
+            # 防止上位章节已切换却误挂到上一章的尾块上
+            if sec_path and cur_unit["section_path"] and sec_path != cur_unit["section_path"]:
+                close_unit()
+                cur_unit = {
+                    "section_path": sec_path,
+                    "page_no": blk["page"],
+                    "elements": [blk],
+                }
+            else:
+                cur_unit["elements"].append(blk)
+
+    close_unit()
+
+    # Stage 2: 单元级输出或递归切分
+    chunks: list[dict] = []
+    for unit in units:
+        sec_path = unit["section_path"]
+        prefix = f"【{sec_path}】\n" if sec_path else ""
+        max_body = max(200, chunk_size - len(prefix))
+
+        full_body = "\n\n".join(el["text"] for el in unit["elements"]).strip()
+        if not full_body:
+            continue
+
+        # 绝大多数条款 <= 800 字：整条无损成块
+        if len(full_body) <= max_body:
+            chunks.append({
+                "content": f"{prefix}{full_body}",
+                "page_no": unit["page_no"],
+                "section_path": sec_path,
+            })
+            continue
+
+        # 超长条款（> 800 字）：展开超长元素（表格保留表头，段落按句递归），再打包加 100 字重叠
+        atomic_items: list[tuple[str, int | None, str]] = []
+        for el in unit["elements"]:
+            el_text, el_page, el_kind = el["text"], el["page"], el["kind"]
+            if len(el_text) <= max_body:
+                atomic_items.append((el_text, el_page, el_kind))
+            elif el_kind == "table":
+                for sub_tbl in _split_markdown_table(el_text, max_body):
+                    atomic_items.append((sub_tbl, el_page, "table"))
+            else:
+                for sub_txt in _recursive_split_text(el_text, max_body, chunk_overlap):
+                    atomic_items.append((sub_txt, el_page, el_kind))
+
+        sub_buf: list[str] = []
+        sub_len = 0
+        sub_page: int | None = None
+        has_real_content = False  # 独立标记，彻底防止 overlap 尾巴锁死 page_no
+
+        def flush_sub() -> str:
+            nonlocal sub_buf, sub_len, sub_page, has_real_content
+            body = "\n\n".join(sub_buf).strip()
+            if body:
+                chunks.append({
+                    "content": f"{prefix}{body}",
+                    "page_no": sub_page if sub_page is not None else unit["page_no"],
+                    "section_path": sec_path,
+                })
+            sub_buf = []
+            sub_len = 0
+            sub_page = None
+            has_real_content = False
+            return body
+
+        for item_text, item_page, item_kind in atomic_items:
+            sep_len = 2 if sub_buf else 0
+            if has_real_content and sub_len + sep_len + len(item_text) > max_body:
+                prev_body = flush_sub()
+                # 若下一块是带表头的独立表格，不拼文本尾巴以免破坏表格结构
+                if item_kind != "table" and chunk_overlap > 0 and prev_body:
+                    tail = prev_body[-chunk_overlap:].strip()
+                    if tail and len(tail) + len(item_text) + 2 <= max_body:
+                        sub_buf.append(tail)
+                        sub_len = len(tail)
+
+            if not has_real_content:
+                sub_page = item_page
+                has_real_content = True
+
+            sub_buf.append(item_text)
+            sub_len += (2 if len(sub_buf) > 1 else 0) + len(item_text)
+
+        if has_real_content:
+            flush_sub()
+
     return chunks
 
 
-# ---------------------------------------------------------------
-# 入库
-# ---------------------------------------------------------------
+
+# --------------------------------------------------------------
+# 入库流程
+# --------------------------------------------------------------
 async def ingest_file(path: Path, title: str | None = None) -> dict:
     raw = path.read_bytes()
     file_hash = hashlib.sha256(raw).hexdigest()
@@ -218,26 +896,24 @@ async def ingest_file(path: Path, title: str | None = None) -> dict:
                        WHERE doc_id = $1 AND content_tsv IS NULL""",
                     doc_id,
                 )
-
         async with pool().acquire() as conn:
             await conn.execute(
                 """UPDATE documents SET status='ready', chunk_count=$1, updated_at=now()
-                   WHERE id=$2""",
-                len(chunks),
-                doc_id,
+                   WHERE id = $2""",
+                len(chunks), doc_id
             )
-        return {"doc_id": doc_id, "chunks": len(chunks), "title": title}
-
+        return {"doc_id": doc_id, "chunks": len(chunks), "title": title,}
+    
     except Exception as exc:
         async with pool().acquire() as conn:
             await conn.execute(
-                "UPDATE documents SET status='failed', error_msg=$1 WHERE id=$2",
-                str(exc)[:500], doc_id,
+                "UPDATE documents SET status='failed', error_message=$1 WHERE id=$2",
+                str(exc)[:500], doc_id
             )
         raise
 
-
 async def ingest_dir(dir_path: Path) -> list[dict]:
+    """扫描目录，按文件类型解析入库。"""
     results = []
     for path in sorted(dir_path.iterdir()):
         if path.suffix.lower() not in (".pdf", ".docx", ".md", ".txt", ".markdown"):
@@ -250,9 +926,27 @@ async def ingest_dir(dir_path: Path) -> list[dict]:
             results.append({"file": path.name, "error": str(exc)})
     return results
 
+def preview_file(path: Path, limit: int = 5) -> None:
+    """本地验收工具：不依赖数据库，直接查看解析与分块结果。"""
+    blocks = parse(path)
+    chunks = chunk_blocks(blocks)
+    print(f"文件: {path.name} | 原始块: {len(blocks)} | 最终 chunk 数: {len(chunks)}")
+    print("=" * 72)
+    for seq, c in enumerate(chunks[:limit]):
+        print(
+            f"[seq={seq}] page_no={c['page_no']} | section={c['section_path']!r} "
+            f"| len={len(c['content'])}"
+        )
+        print(c["content"])
+        print("-" * 72)
+
 
 if __name__ == "__main__":
     import sys
 
-    target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("knowledge_base")
-    print(asyncio.run(ingest_dir(target)))
+    if len(sys.argv) >= 3 and sys.argv[1] == "--preview":
+        limit = int(sys.argv[3]) if len(sys.argv) >= 4 else 5
+        preview_file(Path(sys.argv[2]), limit=limit)
+    else:
+        target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("knowledge_base")
+        print(asyncio.run(ingest_dir(target)))
