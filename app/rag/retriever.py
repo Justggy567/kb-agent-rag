@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 
 from app.config import settings
 from app.db import close_pool, init_pool, pool
-from app.llm import chat_json, embed_with_ollama
+from app.llm import embed_with_ollama
 from app.rag.ingest import build_tsquery, expand_article_refs
+from app.rag.rerank import rerank
 
 
 def _to_pgvector(vec: list[float]) -> str:
@@ -110,63 +112,6 @@ def rrf_fuse(
     )
 
 
-RERANK_PROMPT = """给下面每个候选片段与问题的相关度打分（0-10 的整数）。
-
-10 = 直接回答了问题
-5  = 部分相关，提供了背景
-0  = 完全不相关
-
-【问题】{question}
-
-{candidates}
-
-只输出 JSON：{{"scores": [{{"id": 片段编号, "score": 分数}}]}}"""
-
-
-async def _llm_rerank(question: str, candidates: list[dict]) -> list[dict]:
-    """用大模型当 cross-encoder 打分。放宽单块送审长度至 1000 字，覆盖完整法条/表格。"""
-    if not candidates:
-        return []
-    max_to_score = max(settings.rerank_top_n * 4, len(candidates))
-    listing = "\n\n".join(
-        f"[{c['id']}] {c['content'][:1000]}" for c in candidates[:max_to_score]
-    )
-    data, _ = await chat_json(
-        RERANK_PROMPT.format(question=question, candidates=listing)
-    )
-    score_map = {
-        int(item["id"]): float(item["score"])
-        for item in data.get("scores", [])
-        if str(item.get("id", "")).lstrip("-").isdigit()
-    }
-    for c in candidates:
-        raw = score_map.get(c["id"], 0.0)
-        c["rerank_score"] = max(0.0, min(1.0, raw / 10.0))
-    return sorted(candidates, key=lambda x: x.get("rerank_score", 0.0), reverse=True)
-
-
-_BGE = None
-
-
-async def _bge_rerank(question: str, candidates: list[dict]) -> list[dict]:
-    """本地 cross-encoder（可选）。pip install FlagEmbedding 后自动生效。"""
-    global _BGE
-    if not candidates:
-        return []
-    if _BGE is None:
-        from FlagEmbedding import FlagReranker  # noqa: PLC0415
-
-        _BGE = FlagReranker("BAAI/bge-reranker-v2-m3", use_fp16=True)
-    pairs = [[question, c["content"][:1000]] for c in candidates]
-    scores = _BGE.compute_score(pairs, normalize=True)
-    # 兼容 FlagReranker 仅 1 条输入时直接返回 float 标量的情况
-    if isinstance(scores, (int, float)):
-        scores = [float(scores)]
-    for c, s in zip(candidates, scores, strict=False):
-        c["rerank_score"] = float(s)
-    return sorted(candidates, key=lambda x: x["rerank_score"], reverse=True)
-
-
 def _assign_score(item: dict) -> None:
     """为下游 grade 阈值与引用展示生成量纲一致的置信度（0~1），不改变当前排序顺序。
 
@@ -196,28 +141,27 @@ async def retrieve(
     top_k: int | None = None,
     use_rerank: bool = True,
     vector_only: bool = False,
+    rerank_backend: str | None = None,
 ) -> list[dict]:
-    """评测时用 vector_only / use_rerank 两个开关做三组对照。"""
+    """混合检索主入口：支持用 vector_only / use_rerank / rerank_backend 做三组对照评测。"""
     top_k = top_k or settings.retrieve_top_k
+    candidate_limit = max(top_k * 3, settings.rerank_max_candidates)
 
     if vector_only:
-        fused = await _vector_search(question, max(top_k * 3, 12) if use_rerank else top_k)
+        fused = await _vector_search(question, candidate_limit if use_rerank else top_k)
     else:
         vec, kw = await _gather(question)
         fused = rrf_fuse(named_lists={"vec": vec, "kw": kw})
 
-    candidates = fused[: max(top_k * 3, 12)]
-    if use_rerank and settings.rerank_backend != "none":
-        try:
-            if settings.rerank_backend == "bge":
-                candidates = await _bge_rerank(question, candidates)
-            else:
-                candidates = await _llm_rerank(question, candidates)
-        except Exception:
-            # Rerank 异常时自动降级为 RRF / 向量排序，不阻断主链路
-            pass
-
-    top = candidates[:top_k]
+    if use_rerank:
+        top = await rerank(
+            question,
+            fused[:candidate_limit],
+            top_n=top_k,
+            backend=rerank_backend,
+        )
+    else:
+        top = [{**c} for c in fused[:top_k]]
 
     # SQL 已通过 JOIN 带回 doc_name；仅在缺失时做一次兜底查询（如单测构造的假数据）
     missing_title_ids = [c["doc_id"] for c in top if not c.get("doc_name")]
@@ -263,8 +207,13 @@ def _snippet(content: str, question: str, width: int = 160) -> str:
     return body[pos : pos + width].replace("\n", " ").strip()
 
 
-async def _cli_debug(question: str, top_k: int = 8, use_rerank: bool = False) -> None:
-    """D10 命令行调试工具：对比打印 向量路 / 关键词路 / RRF 融合 结果。"""
+async def _cli_debug(
+    question: str,
+    top_k: int = 8,
+    use_rerank: bool = False,
+    backend: str | None = None,
+) -> None:
+    """D10/D11 命令行调试工具：对比打印 向量路 / 关键词路 / RRF 融合 / Rerank 精排 结果。"""
     await init_pool()
     try:
         print(f"\n问题：{question}")
@@ -276,6 +225,24 @@ async def _cli_debug(question: str, top_k: int = 8, use_rerank: bool = False) ->
             sec = item.get("section_path") or "-"
             return f"[{item.get('doc_name', item['doc_id'])} | {sec}]"
 
+        def _print_rows(title: str, items: list[dict], show_delta: bool = False) -> None:
+            print(f"\n--- {title} ---")
+            for i, item in enumerate(items, 1):
+                _assign_score(item)
+                v_str = f"{item['vec_score']:.4f}" if item.get("vec_score") is not None else "  -   "
+                k_str = f"{item['kw_score']:.4f}" if item.get("kw_score") is not None else "  -   "
+                delta_str = ""
+                if show_delta and item.get("pre_rerank_rank"):
+                    old_rank = item["pre_rerank_rank"]
+                    diff = old_rank - i
+                    arrow = f"↑{diff}" if diff > 0 else (f"↓{-diff}" if diff < 0 else "=")
+                    delta_str = f" (RRF#{old_rank}->{i} {arrow})"
+                print(
+                    f"  {i}. id={item['id']:<4} rrf={item.get('rrf', 0):.5f} "
+                    f"score={item['score']:.4f}({item['score_source']}) "
+                    f"vec={v_str} kw={k_str} ranks={item.get('ranks')}{delta_str}  {_fmt(item)}"
+                )
+
         print(f"\n--- 向量路 Top 5 (共召回 {len(vec)}) ---")
         for i, item in enumerate(vec[:5], 1):
             print(f"  {i}. id={item['id']:<4} vec={item['vec_score']:.4f}  {_fmt(item)}")
@@ -284,29 +251,24 @@ async def _cli_debug(question: str, top_k: int = 8, use_rerank: bool = False) ->
         for i, item in enumerate(kw[:5], 1):
             print(f"  {i}. id={item['id']:<4} kw={item['kw_score']:.4f}   {_fmt(item)}")
 
-        if use_rerank and settings.rerank_backend != "none":
-            candidates = fused[: max(top_k * 3, 12)]
-            if settings.rerank_backend == "bge":
-                candidates = await _bge_rerank(question, candidates)
-            else:
-                candidates = await _llm_rerank(question, candidates)
-            results = candidates[:top_k]
-        else:
-            results = fused[:top_k]
+        rrf_top = [{**c} for c in fused[:top_k]]
+        _print_rows(f"RRF Top {top_k} (融合池 {len(fused)} 条)", rrf_top)
 
-        for c in results:
-            _assign_score(c)
-            c.setdefault("snippet", _snippet(c["content"], question))
-
-        label = "Rerank" if use_rerank else "RRF"
-        print(f"\n--- {label} Top {top_k} (融合池 {len(fused)} 条) ---")
-        for i, item in enumerate(results, 1):
-            v_str = f"{item['vec_score']:.4f}" if item.get("vec_score") is not None else "  -   "
-            k_str = f"{item['kw_score']:.4f}" if item.get("kw_score") is not None else "  -   "
-            print(
-                f"  {i}. id={item['id']:<4} rrf={item.get('rrf', 0):.5f} "
-                f"score={item['score']:.4f}({item['score_source']}) "
-                f"vec={v_str} kw={k_str} ranks={item.get('ranks')}  {_fmt(item)}"
+        if use_rerank:
+            active_backend = backend or settings.rerank_backend
+            pool_limit = max(top_k * 3, settings.rerank_max_candidates)
+            t0 = time.perf_counter()
+            reranked = await rerank(
+                question,
+                fused[:pool_limit],
+                top_n=top_k,
+                backend=active_backend,
+            )
+            ms = (time.perf_counter() - t0) * 1000
+            _print_rows(
+                f"Rerank({active_backend}) Top {top_k} (候选池 {min(len(fused), pool_limit)} 条, {ms:.1f}ms)",
+                reranked,
+                show_delta=True,
             )
     finally:
         await close_pool()
@@ -315,9 +277,28 @@ async def _cli_debug(question: str, top_k: int = 8, use_rerank: bool = False) ->
 if __name__ == "__main__":
     import argparse
 
-    parser = argparse.ArgumentParser(description="D10 混合检索对比调试")
+    logging_format = "%(levelname)s %(name)s: %(message)s"
+    import logging
+
+    logging.basicConfig(level=logging.INFO, format=logging_format)
+
+    parser = argparse.ArgumentParser(description="D10/D11 混合检索与精排对比调试")
     parser.add_argument("question", help="要检索的问题")
     parser.add_argument("-k", "--top-k", type=int, default=8)
     parser.add_argument("--rerank", action="store_true", help="同时启用 Rerank 精排")
+    parser.add_argument(
+        "--backend",
+        choices=["bge", "llm", "none"],
+        default=None,
+        help="覆盖 RERANK_BACKEND（指定 bge/llm 时自动启用精排）",
+    )
     args = parser.parse_args()
-    asyncio.run(_cli_debug(args.question, top_k=args.top_k, use_rerank=args.rerank))
+    enable_rerank = args.rerank or (args.backend is not None and args.backend != "none")
+    asyncio.run(
+        _cli_debug(
+            args.question,
+            top_k=args.top_k,
+            use_rerank=enable_rerank,
+            backend=args.backend,
+        )
+    )
