@@ -8,6 +8,7 @@ from app.agent.state import AgentState
 from app.agent.tools import metric_tool
 from app.config import settings
 from app.llm import chat
+from app.rag.ask import REFUSAL_ANSWER, build_citations, should_refuse, verify_citations
 from app.rag.retriever import retrieve as rag_retrieve
 
 
@@ -107,18 +108,7 @@ async def retrieve(state: AgentState, config: dict) -> dict:
         items = []
         emit({"type": "warn", "message": f"知识库检索失败：{exc}"})
 
-    citations = [
-        {
-            "chunk_id": c["id"],
-            "doc_id": c["doc_id"],
-            "doc_name": c.get("doc_name"),
-            "page_no": c.get("page_no"),
-            "section_path": c.get("section_path"),
-            "snippet": c.get("snippet") or c["content"][:160],
-            "score": round(float(c.get("score", 0)), 4),
-        }
-        for c in items
-    ]
+    citations = build_citations(items)
     emit({"type": "sources", "items": [{k: v for k, v in c.items() if k != "content"} for c in citations]})
     return {
         "retrieved": items,
@@ -224,7 +214,20 @@ async def generate(state: AgentState, config: dict) -> dict:
         emit({"type": "token", "text": answer})
         return {"answer": answer}
 
-    context = prompts.build_context(state.get("retrieved") or [])
+    # 知识库路由的检索层硬拒答兜底：召回为空或重试后最高分仍低于阈值，直接短路，不进 LLM 防幻觉
+    retrieved = state.get("retrieved") or []
+    if route_name == "kb":
+        refuse_flag, top_score = should_refuse(retrieved)
+        if refuse_flag:
+            emit({"type": "step", "name": "refuse", "score": round(top_score, 3)})
+            emit({"type": "token", "text": REFUSAL_ANSWER})
+            return {
+                "answer": REFUSAL_ANSWER,
+                "citations": [],
+                "timings": {**(state.get("timings") or {}), "generate": 0},
+            }
+
+    context = prompts.build_context(retrieved)
     sql_block = "（无）"
     if sql_result and sql_result.get("ok"):
         sql_block = (
@@ -271,36 +274,18 @@ async def generate(state: AgentState, config: dict) -> dict:
 
 
 # ---------------------------------------------------------------
-import re  # noqa: E402
-
-_CITE_RE = re.compile(r"\[(\d+)\]")
-
-
 async def verify(state: AgentState, config: dict) -> dict:
-    """引用编号校验：模型可能引用 [7] 但只有 5 条来源，越界的直接剔除。"""
+    """引用编号校验：兼容全角/多编号，越界与零来源幻觉直接剔除，并保留原始 ref 防前端卡片错位。"""
     answer = state.get("answer") or ""
     citations = state.get("citations") or []
-    n = len(citations)
 
-    if n == 0:
-        return {}
+    # 流式场景保留原编号（renumber=False），避免正文跳字；每条保留的 citation 携带对应 ref 供前端渲染
+    checked = verify_citations(answer, citations, renumber=False)
 
-    bad: set[int] = set()
-
-    def _check(m: re.Match) -> str:
-        idx = int(m.group(1))
-        if 1 <= idx <= n:
-            return m.group(0)
-        bad.add(idx)
-        return ""
-
-    cleaned = _CITE_RE.sub(_check, answer)
-    used = sorted({int(x) for x in _CITE_RE.findall(cleaned)})
-
-    if bad:
-        _emit(config)({"type": "step", "name": "verify", "dropped": sorted(bad)})
+    if checked["dropped"]:
+        _emit(config)({"type": "step", "name": "verify", "dropped": checked["dropped"]})
 
     return {
-        "answer": cleaned,
-        "citations": [citations[i - 1] for i in used if i <= n],
+        "answer": checked["answer"],
+        "citations": checked["citations"],
     }

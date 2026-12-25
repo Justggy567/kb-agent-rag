@@ -149,6 +149,10 @@ async function send(question) {
         buffer += event.text;
         paint();
         break;
+      case 'answer_final':
+        buffer = event.text || '';
+        paint();
+        break;
       case 'route': {
         const chip = document.createElement('span');
         chip.className = 'step';
@@ -320,10 +324,19 @@ function renderCitations(el, items) {
   items.forEach((c, i) => {
     const card = document.createElement('div');
     card.className = 'cite';
+    const refNo = c.ref ?? i + 1;
     const loc = [c.page_no ? `第 ${c.page_no} 页` : null, c.section_path].filter(Boolean).join(' · ');
-    card.innerHTML = `
-      <div class="cite-head">[${i + 1}] ${c.doc_name || '文档'}</div>
-      <div class="cite-body">${(c.snippet || '').replace(/</g, '&lt;')}</div>`;
+
+    const head = document.createElement('div');
+    head.className = 'cite-head';
+    head.textContent = `[${refNo}] ${c.doc_name || '文档'}`;
+
+    const body = document.createElement('div');
+    body.className = 'cite-body';
+    body.textContent = c.snippet || '';
+
+    card.appendChild(head);
+    card.appendChild(body);
     card.title = loc || '';
     el.appendChild(card);
   });

@@ -6,6 +6,7 @@ Route = Literal["kb", "sql", "both", "direct"]
 
 
 class Citation(TypedDict, total=False):
+    ref: int
     chunk_id: int
     doc_id: int
     doc_name: str

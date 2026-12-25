@@ -980,10 +980,26 @@ async def ingest_file(path: Path, title: str | None = None) -> dict:
         raise
 
 
+_IGNORED_DOC_STEMS = {"readme", "知识库清单与准备指南"}
+
+
+def _should_skip_file(path: Path) -> bool:
+    """批量扫描目录时跳过隐藏文件及开发说明/指南类非业务文档，避免污染知识库与拒答评测。"""
+    if not path.is_file() or path.name.startswith("."):
+        return True
+    stem_lower = path.stem.lower()
+    if stem_lower in _IGNORED_DOC_STEMS or "准备指南" in path.stem:
+        return True
+    return False
+
+
 async def ingest_dir(dir_path: Path) -> list[dict]:
-    """扫描目录，按文件类型解析入库。"""
+    """扫描目录，按文件类型解析入库（自动跳过 README/准备指南等非业务说明文件）。"""
     results = []
     for path in sorted(dir_path.iterdir()):
+        if _should_skip_file(path):
+            print(f"- 跳过说明/非业务文件: {path.name}")
+            continue
         if path.suffix.lower() not in (".pdf", ".docx", ".md", ".txt", ".markdown"):
             continue
         try:

@@ -155,6 +155,7 @@ async def chat_stream(payload: ChatRequest, request: Request):
 
     async def event_gen():
         yield _sse({"type": "session", "session_id": session_id})
+        streamed_parts: list[str] = []
         try:
             while True:
                 try:
@@ -162,17 +163,27 @@ async def chat_stream(payload: ChatRequest, request: Request):
                 except asyncio.TimeoutError:
                     if task.done():
                         while not queue.empty():
-                            yield _sse(queue.get_nowait())
+                            queued = queue.get_nowait()
+                            if queued.get("type") == "token":
+                                streamed_parts.append(queued.get("text") or "")
+                            yield _sse(queued)
                         break
                     if await request.is_disconnected():
                         task.cancel()
                         return
                     continue
+                if event.get("type") == "token":
+                    streamed_parts.append(event.get("text") or "")
                 yield _sse(event)
 
             result = task.result()
             latency = int((time.perf_counter() - t0) * 1000)
             usage = result.get("usage") or {}
+
+            final_answer = result.get("answer") or ""
+            if final_answer != "".join(streamed_parts):
+                # verify 节点剔除了越界引用或规范了全角括号时，同步修正前端已渲染的流式正文
+                yield _sse({"type": "answer_final", "text": final_answer})
 
             citations = result.get("citations") or []
             if citations:
@@ -181,7 +192,7 @@ async def chat_stream(payload: ChatRequest, request: Request):
             await _save(
                 session_id,
                 "assistant",
-                result.get("answer") or "",
+                final_answer,
                 citations=citations,
                 route=result.get("route"),
                 token_in=usage.get("token_in"),

@@ -31,7 +31,6 @@ class Settings(BaseSettings):
 
     rerank_backend: str = "llm"          # llm / bge / none
     rerank_model: str = "BAAI/bge-reranker-v2-m3"
-    rerank_top_n: int = 5
     rerank_max_candidates: int = 20      # 最多送入精排的候选条数
     rerank_max_chars: int = 1000         # 单块送审截断长度（避免 512 切掉法条尾部）
     rerank_max_length: int = 1024        # Cross-Encoder tokenizer 最大 token 数
