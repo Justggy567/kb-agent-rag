@@ -4,15 +4,11 @@ from __future__ import annotations
 import asyncio
 import uuid
 from pathlib import Path
-
-from fastapi import APIRouter, File, HTTPException, UploadFile
-
+from fastapi import APIRouter, Path as FastAPIPath, UploadFile, File, HTTPException
 from app.config import settings
 from app.db import pool
 from app.rag.ingest import ingest_file
 from typing import Annotated
-from fastapi import Path
-from app.db import ro_pool
 
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
@@ -55,7 +51,7 @@ async def upload(file: UploadFile = File(...)):
 
 @router.get("")
 async def list_documents():
-    async with ro_pool().acquire() as conn:
+    async with pool().acquire() as conn:
         rows = await conn.fetch(
             """SELECT id, title, source_type, status, chunk_count, page_count,
                       error_msg, created_at
@@ -91,7 +87,7 @@ async def delete_document(doc_id: int):
 
 @router.get("/stats")
 async def stats():
-    async with ro_pool().acquire() as conn:
+    async with pool().acquire() as conn:
         row = await conn.fetchrow(
             """SELECT count(*) AS docs,
                       coalesce(sum(chunk_count), 0) AS chunks
@@ -103,9 +99,9 @@ async def stats():
 
 @router.get("/{doc_id}")
 async def get_document(
-    doc_id: Annotated[int, Path(gt=0)]
+    doc_id: Annotated[int, FastAPIPath(gt=0)]
 ):
-    async with ro_pool().acquire() as conn:
+    async with pool().acquire() as conn:
         row = await conn.fetchrow(
             """
             SELECT

@@ -22,7 +22,7 @@ from docx.table import Table
 from docx.text.paragraph import Paragraph
 
 from app.config import settings
-from app.db import pool
+from app.db import close_pool, init_pool, pool
 from app.llm import embed_with_ollama
 
 CHUNK_SIZE = 800          # 目标字符数(单块目标上限)
@@ -82,15 +82,14 @@ _CN_CHAR_TO_NUM = {
 }
 _CN_UNIT = {"十": 10, "百": 100, "千": 1000}
 
-
 def int_to_cn(n: int) -> str:
-    """阿拉伯数字转中文条号（1~9999）"""
+    """将 1~9999 的正整数转为规范中文数字（如 25 -> '二十五'，115 -> '一百一十五'）。"""
     if not (1 <= n <= 9999):
         raise ValueError("只支持 1~9999 的整数")
     if n < 10:
         return _CN_DIGITS[n]
-    parts = []
-    for unit, char in zip([1000, 100, 10], "千百十"):
+    parts: list[str] = []
+    for unit, char in zip((1000, 100, 10), "千百十"):
         digit, n = divmod(n, unit)
         if digit:
             parts.append(_CN_DIGITS[digit] + char)
@@ -98,66 +97,90 @@ def int_to_cn(n: int) -> str:
             parts.append("零")
     if n:
         parts.append(_CN_DIGITS[n])
-    return "".join(parts).rstrip("零").replace("一十", "十")
+    res = "".join(parts).rstrip("零")
+    return res[1:] if res.startswith("一十") else res
+
 
 def cn_to_int(s: str) -> int:
-    """中文条号转阿拉伯数字（1~9999）"""
+    """将中文数字转为整数（如 '二十五' -> 25，'十二' -> 12）。"""
     if not s:
         raise ValueError("空字符串无法转换")
+    if s.isdigit():
+        val = int(s)
+        if 1 <= val <= 9999:
+            return val
+        raise ValueError("转换结果不在 1~9999 范围内")
+
     total = 0
-    unit = 1
     num = 0
-    for char in reversed(s):
-        if char in _CN_UNIT:
-            unit = _CN_UNIT[char]
-            if num == 0:
+    for ch in s:
+        if ch in _CN_CHAR_TO_NUM:
+            num = _CN_CHAR_TO_NUM[ch]
+        elif ch in _CN_UNIT:
+            unit = _CN_UNIT[ch]
+            if num == 0 and unit == 10:
                 num = 1
             total += num * unit
             num = 0
-        elif char in _CN_CHAR_TO_NUM:
-            num = _CN_CHAR_TO_NUM[char]
         else:
-            raise ValueError(f"无法识别的中文数字字符：{char}")
-    total += num * unit
-    return total if 1 <= total <= 9999 else ValueError("转换结果不在 1~9999 范围内")
+            raise ValueError(f"无法识别的中文数字字符：{ch}")
+    total += num
+    if not (1 <= total <= 9999):
+        raise ValueError("转换结果不在 1~9999 范围内")
+    return total
 
 
 def expand_article_refs(text: str) -> str:
-    """把文本中的中文/阿拉伯条号引用扩展成双向形式，便于检索。
+    """双向扩展条款编号，兼容 '第25条' / '第 25 条' 与 '第二十五条' 互相命中。"""
+    # 先把带空格的阿拉伯条号规整为紧凑形式（如 '第 25 条' -> '第25条'），避免拆出单字噪声
+    normalized = re.sub(r"第\s*(\d{1,4})\s*([编章节条])", r"第\1\2", text)
+    extras: list[str] = []
 
-    "第 3 条" -> "第 3 条 第三条"
-    "第三条" -> "第三条 第 3 条"
-    """
-    def repl(match: re.Match) -> str:
-        full, num = match.group(1), match.group(2)
+    for m in re.finditer(r"第(\d{1,4})([编章节条])", normalized):
+        val = int(m.group(1))
+        if 1 <= val <= 9999:
+            extras.append(f"第{val}{m.group(2)}")
+            extras.append(f"第{int_to_cn(val)}{m.group(2)}")
+
+    for m in re.finditer(r"第\s*([一二三四五六七八九十百零〇]+)\s*([编章节条])", normalized):
         try:
-            if re.match(r"\d+", num):
-                cn_num = int_to_cn(int(num))
-                return f"{full} {full.replace(num, cn_num)}"
-            else:
-                ar_num = str(cn_to_int(num))
-                return f"{full} {full.replace(num, ar_num)}"
+            val = cn_to_int(m.group(1))
+            extras.append(f"第{m.group(1)}{m.group(2)}")
+            extras.append(f"第{val}{m.group(2)}")
         except ValueError:
-            return full
+            continue
 
-    return ARTICLE_RE.sub(repl, text)
-
-
+    if not extras:
+        return normalized
+    return f"{normalized} {' '.join(dict.fromkeys(extras))}"
 
 
 # ---------------------------------------------------------------
 # 分词与 PostgreSQL tsquery 构造
 # ---------------------------------------------------------------
+_ARTICLE_NUM_TOKEN_RE = re.compile(r"^第\d{1,4}[编章节条]$")
+_BIGRAM_TOKEN_RE = re.compile(
+    r"第\d{1,4}[编章节条]|[\u4e00-\u9fff]+|\d+\.\d+|[A-Za-z0-9]+"
+)
+_SAFE_TSQ_TERM_RE = re.compile(
+    r"第\d{1,4}[编章节条]|[\u4e00-\u9fff]+|\d+\.\d+|[a-z0-9]+"
+)
+_QUERY_SINGLE_CJK_STOP = frozenset(
+    "第条章节编款的了和与及或是在有为对以按从到被把将可应须算呢吗吧啊呀"
+)
+
+
 def to_bigram(text: str) -> str:
-    """把中文切成二元组，英文/数字按词保留。
+    """把中文切成二元组，阿拉伯条号（如 第25条）及英文/数字按整体词保留。
 
     "退货窗口是三十天" -> "退货 货窗 窗口 口是 是三 三十 十天"
-    这样 tsvector('simple') 才能建出有效的倒排索引。
+    "第25条销售额"   -> "第25条 销售 售额"（避免拆成单字 "第" "25" "条" 污染倒排索引）
     """
     out: list[str] = []
-    # \d+\.\d+ 保留折扣率等小数（如 0.25）；其余英文/数字按词切分
-    for token in re.findall(r"[\u4e00-\u9fff]+|\d+\.\d+|[A-Za-z0-9]+", text):
-        if re.match(r"[\u4e00-\u9fff]", token):
+    for token in _BIGRAM_TOKEN_RE.findall(text):
+        if _ARTICLE_NUM_TOKEN_RE.match(token):
+            out.append(token)
+        elif re.match(r"[\u4e00-\u9fff]", token):
             if len(token) == 1:
                 out.append(token)
             else:
@@ -175,18 +198,26 @@ def build_tsquery(query: str, max_terms: int = 64) -> str:
     if not bigram_str.strip():
         return ""
 
-    # 去重保序，并二次兜底确保不含任何 PostgreSQL tsquery 特殊符号
+    # 去重保序，并二次兜底确保不含任何 PostgreSQL tsquery 特殊符号；
+    # 同时剔除高频单字结构虚词（如 "第"、"条"、"算"），降低 OR 查询噪声。
     safe_terms: list[str] = []
+    fallback_terms: list[str] = []
     seen: set[str] = set()
     for term in bigram_str.split():
         if term in seen:
             continue
-        if re.fullmatch(r"[\u4e00-\u9fff]+|\d+\.\d+|[a-z0-9]+", term):
-            seen.add(term)
-            safe_terms.append(term)
-            if len(safe_terms) >= max_terms:
-                break
-    return " | ".join(safe_terms)
+        if not _SAFE_TSQ_TERM_RE.fullmatch(term):
+            continue
+        seen.add(term)
+        fallback_terms.append(term)
+        if len(term) == 1 and term in _QUERY_SINGLE_CJK_STOP:
+            continue
+        safe_terms.append(term)
+        if len(safe_terms) >= max_terms:
+            break
+
+    chosen = safe_terms or fallback_terms[:max_terms]
+    return " | ".join(chosen)
 
 
 # ---------------------------------------------------------------
@@ -833,84 +864,121 @@ def chunk_blocks(
 # 入库流程
 # --------------------------------------------------------------
 async def ingest_file(path: Path, title: str | None = None) -> dict:
+    """ 幂等单事务入库：
+    1. 仅跳过 status='ready' 的相同 sha256 文件；历史 failed 记录允许自动重试覆盖
+    2. 在事务外完成解析、分块与全部批量 embedding，避免长事务占用连接
+    3. 在单个数据库事务内原子写入 documents 与全部 chunks（含 content_tsv），失败自动全回滚
+    """
     raw = path.read_bytes()
     file_hash = hashlib.sha256(raw).hexdigest()
     title = title or path.stem
+    source_type = path.suffix.lstrip(".").lower()
 
+    # 1. 真幂等检查：只有已 ready 的同哈希文件才跳过
     async with pool().acquire() as conn:
-        existed = await conn.fetchval(
-            "SELECT id FROM documents WHERE file_hash = $1", file_hash
+        existed = await conn.fetchrow(
+            "SELECT id, status FROM documents WHERE file_hash = $1", file_hash
         )
-        if existed:
-            return {"doc_id": existed, "skipped": True, "reason": "文件已存在（sha256 相同）"}
+        if existed and existed["status"] == "ready":
+            return {
+                "doc_id": existed["id"],
+                "skipped": True,
+                "reason": "文件已存在（sha256 相同且状态为 ready）",
+            }
+        prev_doc_id: int | None = existed["id"] if existed else None
 
-        doc_id = await conn.fetchval(
-            """INSERT INTO documents (title, source_type, file_path, file_hash,
-                                      file_size, status)
-               VALUES ($1, $2, $3, $4, $5, 'parsing') RETURNING id""",
-            title, path.suffix.lstrip(".").lower(), str(path), file_hash, len(raw),
-        )
-
+    # 2. 事务外完成解析、分块与批量向量化
     try:
         blocks = parse(path)
         chunks = chunk_blocks(blocks)
         if not chunks:
             raise ValueError("解析后没有提取到文本，可能是扫描件（需要 OCR）")
 
-        # 分批 embedding，避免一次请求太大
-        async with pool().acquire() as conn:
-            await conn.execute(
-                "UPDATE documents SET status='indexing', page_count=$1 WHERE id=$2",
-                max((c["page_no"] or 0) for c in chunks) or None,
-                doc_id,
-            )
-
+        all_vectors: list[list[float]] = []
         batch_size = 16
         for start in range(0, len(chunks), batch_size):
             batch = chunks[start : start + batch_size]
             texts = [c["content"][:MAX_CHARS_PER_REQUEST] for c in batch]
             vectors = await embed_with_ollama(texts)
-            rows = [
-                (
-                    doc_id,
-                    start + i,
-                    c["content"],
-                    to_bigram(c["content"]),
-                    str(vectors[i]),
-                    c["page_no"],
-                    c["section_path"],
-                    len(c["content"]),
+            if len(vectors) != len(batch):
+                raise ValueError(
+                    f"embedding 数量不匹配：期望 {len(batch)}，实际 {len(vectors)}"
                 )
-                for i, c in enumerate(batch)
-            ]
-            async with pool().acquire() as conn:
+            all_vectors.extend(vectors)
+
+        page_count = max((c["page_no"] or 0) for c in chunks) or None
+
+        # 3. 单事务原子写入 documents + 全部 chunks + content_tsv
+        async with pool().acquire() as conn:
+            async with conn.transaction():
+                if prev_doc_id is not None:
+                    doc_id = prev_doc_id
+                    await conn.execute("DELETE FROM chunks WHERE doc_id = $1", doc_id)
+                    await conn.execute(
+                        """UPDATE documents
+                           SET title = $1, source_type = $2, file_path = $3,
+                               file_size = $4, page_count = $5, chunk_count = $6,
+                               status = 'ready', error_msg = NULL, updated_at = now()
+                           WHERE id = $7""",
+                        title, source_type, str(path), len(raw),
+                        page_count, len(chunks), doc_id,
+                    )
+                else:
+                    doc_id = await conn.fetchval(
+                        """INSERT INTO documents
+                               (title, source_type, file_path, file_hash,
+                                file_size, page_count, chunk_count, status)
+                           VALUES ($1, $2, $3, $4, $5, $6, $7, 'ready')
+                           RETURNING id""",
+                        title, source_type, str(path), file_hash,
+                        len(raw), page_count, len(chunks),
+                    )
+
+                rows = [
+                    (
+                        doc_id,
+                        seq,
+                        c["content"],
+                        to_bigram(c["content"]),
+                        str(all_vectors[seq]),
+                        c["page_no"],
+                        c["section_path"],
+                        len(c["content"]),
+                    )
+                    for seq, c in enumerate(chunks)
+                ]
                 await conn.executemany(
-                    """INSERT INTO chunks (doc_id, seq, content, content_bigram, embedding,
-                                           page_no, section_path, token_count)
-                       VALUES ($1, $2, $3, $4, $5::vector,
-                               $6, $7, $8)""",
+                    """INSERT INTO chunks
+                           (doc_id, seq, content, content_bigram, content_tsv,
+                            embedding, page_no, section_path, token_count)
+                       VALUES ($1, $2, $3, $4, to_tsvector('simple', $4),
+                               $5::vector, $6, $7, $8)""",
                     rows,
                 )
-                await conn.execute(
-                    """UPDATE chunks SET content_tsv = to_tsvector('simple', content_bigram)
-                       WHERE doc_id = $1 AND content_tsv IS NULL""",
-                    doc_id,
-                )
-        async with pool().acquire() as conn:
-            await conn.execute(
-                """UPDATE documents SET status='ready', chunk_count=$1, updated_at=now()
-                   WHERE id = $2""",
-                len(chunks), doc_id
-            )
-        return {"doc_id": doc_id, "chunks": len(chunks), "title": title,}
-    
+
+        return {"doc_id": doc_id, "chunks": len(chunks), "title": title}
+
     except Exception as exc:
+        # 失败隔离：仅记录文档失败状态，不残留任何半截 chunks
+        err = str(exc)[:500]
         async with pool().acquire() as conn:
-            await conn.execute(
-                "UPDATE documents SET status='failed', error_message=$1 WHERE id=$2",
-                str(exc)[:500], doc_id
-            )
+            if prev_doc_id is not None:
+                await conn.execute(
+                    """UPDATE documents
+                       SET status = 'failed', error_msg = $1, updated_at = now()
+                       WHERE id = $2""",
+                    err, prev_doc_id,
+                )
+            else:
+                await conn.execute(
+                    """INSERT INTO documents
+                           (title, source_type, file_path, file_hash,
+                            file_size, status, error_msg)
+                       VALUES ($1, $2, $3, $4, $5, 'failed', $6)""",
+                    title, source_type, str(path), file_hash, len(raw), err,
+                )
         raise
+
 
 async def ingest_dir(dir_path: Path) -> list[dict]:
     """扫描目录，按文件类型解析入库。"""
@@ -941,6 +1009,18 @@ def preview_file(path: Path, limit: int = 5) -> None:
         print("-" * 72)
 
 
+async def _cli_ingest(target: Path) -> None:
+    """命令行入库入口：显式初始化并在退出时释放连接池。"""
+    await init_pool()
+    try:
+        if target.is_file():
+            print(await ingest_file(target))
+        else:
+            print(await ingest_dir(target))
+    finally:
+        await close_pool()
+
+
 if __name__ == "__main__":
     import sys
 
@@ -949,4 +1029,4 @@ if __name__ == "__main__":
         preview_file(Path(sys.argv[2]), limit=limit)
     else:
         target = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("knowledge_base")
-        print(asyncio.run(ingest_dir(target)))
+        asyncio.run(_cli_ingest(target))
