@@ -122,6 +122,16 @@ async def lifespan(app: FastAPI):
         )
         app.state.ck_pool = ck_pool
 
+        # D19：启动自检，防止调大 MAX_RETRY 但忘了同步放大 GRAPH_RECURSION_LIMIT 导致合法重试被误熔断
+        if settings.graph_recursion_limit < settings.min_safe_recursion_limit:
+            log.warning(
+                "当前 graph_recursion_limit=%d 小于 max_retry=%d 所需的安全步数（%d），"
+                "满额重试可能触发 GraphRecursionError 熔断",
+                settings.graph_recursion_limit,
+                settings.max_retry,
+                settings.min_safe_recursion_limit,
+            )
+
         log.info("图已编译，服务就绪")
 
         yield

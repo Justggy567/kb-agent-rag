@@ -631,8 +631,12 @@ async def main() -> None:
     print("=" * 94)
 
     # D16 专注验证图拓扑、状态隔离与重试环（通过 Mock nodes.chat 断言节点调用次数与 Token 累加）；
-    # D17 默认开启 hybrid 规则快车道会短路部分路由 LLM 调用，因此这里固定以 llm 策略运行 D16 离线测试。
-    with patch.object(settings, "route_strategy", "llm"):
+    # D17 默认开启 hybrid 规则快车道、D19 默认开启 hybrid LLM 自反思扩写，会改变 nodes.chat 调用次数，
+    # 因此这里固定以 route_strategy="llm"、expand_strategy="rule" 运行 D16 离线回归测试。
+    with (
+        patch.object(settings, "route_strategy", "llm"),
+        patch.object(settings, "expand_strategy", "rule"),
+    ):
         c1 = run_check1_topology_and_mermaid()
         c2 = await run_check2_state_and_checkpointer()
         c3 = await run_check3_four_routes()

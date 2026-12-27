@@ -51,9 +51,19 @@ class Settings(BaseSettings):
     history_turn_max_chars: int = 300          # 单条助手回复写入记忆时的截断上限（留住日期与关键数字）
     checkpointer_connect_timeout: float = 5.0  # AsyncPostgresSaver 连接池打开超时（秒）
 
+    # 自反思重试环与防死循环熔断（D19：LLM 反思扩写 + 全局递归步数配置化）
+    expand_strategy: str = "hybrid"            # hybrid（第1次重试LLM反思+后续规则兜底）/ llm / rule
+    expand_max_tokens: int = 80                # 反思扩写最大输出 token（只需一句简洁检索词）
+    max_retry: int = 2                         # 检索低分最大重试次数
+    graph_recursion_limit: int = 20            # 图执行步数硬上限：both(8步) + 2次重试(2×4步) = 16步，留 4 步余量
+
     # 其他
     upload_dir: str = "./data/uploads"
-    max_retry: int = 2
+
+    @property
+    def min_safe_recursion_limit(self) -> int:
+        """按当前 max_retry 推算全图最长合法路径所需的最小安全递归步数（both 8 步 + 每轮重试 4 步 + 4 步余量）。"""
+        return 8 + max(int(self.max_retry), 0) * 4 + 4
 
     # @property
     # def dsn(self) -> str:

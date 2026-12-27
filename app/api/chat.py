@@ -3,17 +3,26 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import time
 import uuid
 
 from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
+from langgraph.errors import GraphRecursionError
 from pydantic import BaseModel, Field
 
 from app.config import settings
 from app.db import pool
 
+logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api", tags=["chat"])
+
+# D19：触发 LangGraph recursion_limit 安全熔断时的兜底回复（避免裸抛 500 或泄露内部堆栈）
+RECURSION_FALLBACK_ANSWER = (
+    "本次检索与推理步骤已达安全上限，暂未能定位足够依据。"
+    "请尝试换一种更具体的问法，或补充业务关键词后重试。"
+)
 
 
 class ChatRequest(BaseModel):
@@ -42,6 +51,7 @@ def initial_state(question: str, history: str = "", *, reset_turns: bool = False
         "query": question,
         "history": history,
         "rewritten": "",
+        "retrieval_query": "",
         "route": "kb",
         "route_source": "",
         "clarify_question": "",
@@ -51,6 +61,9 @@ def initial_state(question: str, history: str = "", *, reset_turns: bool = False
         "answer": "",
         "retry": 0,
         "grade_action": "",
+        "grade_result": "",
+        "grade_history": [],
+        "kb_degraded": False,
         "error": None,
         "usage": {"token_in": 0, "token_out": 0},
         "timings": {},
@@ -227,8 +240,8 @@ async def chat_stream(payload: ChatRequest, request: Request):
             initial_state(payload.question, fallback_history),
             config={
                 "configurable": {"thread_id": session_id, "emit": emit},
-                # 最长路径（both 走 8 步 + 2 轮重试各 4 步 = 16 步），给足 20 步防止合法重试触发 GraphRecursionError
-                "recursion_limit": 20,
+                # D19：统一读取配置的 recursion_limit（默认 20，覆盖 both 8 步 + 2 轮重试 8 步 = 16 步）
+                "recursion_limit": settings.graph_recursion_limit,
             },
         )
 
@@ -287,6 +300,10 @@ async def chat_stream(payload: ChatRequest, request: Request):
                     "rewritten": result.get("rewritten") or "",
                     "route": result.get("route"),
                     "route_source": result.get("route_source") or "",
+                    "retry": result.get("retry", 0),
+                    "grade_result": result.get("grade_result") or "",
+                    "grade_history": result.get("grade_history") or [],
+                    "kb_degraded": bool(result.get("kb_degraded", False)),
                     "usage": usage,
                     "timings": result.get("timings"),
                     "trace": result.get("trace") or [],
@@ -295,6 +312,33 @@ async def chat_stream(payload: ChatRequest, request: Request):
             )
         except asyncio.CancelledError:
             raise
+        except GraphRecursionError:
+            # D19：图执行触发 recursion_limit 安全熔断时优雅降级，不向前端暴露内部异常堆栈
+            latency = int((time.perf_counter() - t0) * 1000)
+            logger.warning(
+                "SSE 问答触发 recursion_limit=%d 熔断（session_id=%s, question=%r）",
+                settings.graph_recursion_limit,
+                session_id,
+                payload.question,
+            )
+            yield _sse(
+                {
+                    "type": "step",
+                    "name": "recursion_limit",
+                    "limit": settings.graph_recursion_limit,
+                }
+            )
+            yield _sse({"type": "token", "text": RECURSION_FALLBACK_ANSWER})
+            yield _sse(
+                {
+                    "type": "done",
+                    "session_id": session_id,
+                    "degraded": True,
+                    "error": "recursion_limit_exceeded",
+                    "retry": settings.max_retry,
+                    "latency_ms": latency,
+                }
+            )
         except Exception as exc:
             yield _sse({"type": "error", "message": f"处理失败：{exc}"})
             yield _sse({"type": "done", "error": True})
@@ -320,14 +364,43 @@ async def chat_once(payload: ChatRequest, request: Request):
     fallback_history = await _load_fallback_history(graph, session_id)
     await _save(session_id, "user", payload.question)
 
-    result = await graph.ainvoke(
-        initial_state(payload.question, fallback_history),
-        config={
-            "configurable": {"thread_id": session_id},
-            # 与流式接口保持一致：both + 2 次重试最多 16 步，设 20 既不误伤合法重试又能防死循环
-            "recursion_limit": 20,
-        },
-    )
+    try:
+        result = await graph.ainvoke(
+            initial_state(payload.question, fallback_history),
+            config={
+                "configurable": {"thread_id": session_id},
+                # D19：统一读取配置的 recursion_limit，与流式接口保持一致
+                "recursion_limit": settings.graph_recursion_limit,
+            },
+        )
+    except GraphRecursionError:
+        # D19：触发安全步数熔断时优雅降级返回兜底回答，不抛 HTTP 500，也不污染会话记忆
+        latency = int((time.perf_counter() - t0) * 1000)
+        logger.warning(
+            "非流式问答触发 recursion_limit=%d 熔断（session_id=%s, question=%r）",
+            settings.graph_recursion_limit,
+            session_id,
+            payload.question,
+        )
+        return {
+            "session_id": session_id,
+            "rewritten": payload.question,
+            "answer": RECURSION_FALLBACK_ANSWER,
+            "route": "",
+            "route_source": "",
+            "retry": settings.max_retry,
+            "grade_result": "exhausted",
+            "grade_history": [],
+            "kb_degraded": True,
+            "degraded": True,
+            "error": "recursion_limit_exceeded",
+            "citations": [],
+            "sql_result": None,
+            "usage": {"token_in": 0, "token_out": 0},
+            "timings": {},
+            "trace": [],
+            "latency_ms": latency,
+        }
 
     latency = int((time.perf_counter() - t0) * 1000)
     usage = result.get("usage") or {}
@@ -351,6 +424,11 @@ async def chat_once(payload: ChatRequest, request: Request):
         "answer": final_answer,
         "route": result.get("route"),
         "route_source": result.get("route_source") or "",
+        "retry": result.get("retry", 0),
+        "grade_result": result.get("grade_result") or "",
+        "grade_history": result.get("grade_history") or [],
+        "kb_degraded": bool(result.get("kb_degraded", False)),
+        "degraded": bool(result.get("kb_degraded", False)),
         "citations": citations,
         "sql_result": result.get("sql_result"),
         "usage": usage,

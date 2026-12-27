@@ -7,7 +7,17 @@ import time
 from datetime import date
 
 from app.agent import prompts
-from app.agent.state import AfterRetrieveBranch, AgentState, GradeAction, Route, RouteSource, Turn
+from app.agent.state import (
+    AfterRetrieveBranch,
+    AgentState,
+    ExpandSource,
+    GradeAction,
+    GradeRecord,
+    GradeResult,
+    Route,
+    RouteSource,
+    Turn,
+)
 from app.agent.tools import metric_tool
 from app.config import settings
 from app.llm import chat
@@ -100,17 +110,25 @@ _RETRY_EXPANSION_HINTS: tuple[str, ...] = (
     "条款 细则 阈值 审批",
 )
 
-# 改写器常见冗余前缀（LLM 偶尔输出 "改写后的问题：..." 等说明性抬头）
+# 改写器常见冗余前缀（LLM 偶尔输出 "改写后的问题：..." / "检索词：..." 等说明性抬头）
 _REWRITE_PREFIX_RE = re.compile(
-    r"^(?:改写后的(?:完整)?问题|重写后的(?:完整)?问题|完整问题|改写结果|重写结果|改写|输出|问题)\s*[:：]\s*"
+    r"^(?:改写后的(?:完整)?问题|重写后的(?:完整)?问题|完整问题|改写结果|重写结果|"
+    r"新的?检索词|扩写后的?检索词|检索词|查询词|改写|扩写|输出|问题)\s*[:：]\s*"
 )
 
 # 改写器首尾噪点引号与空白（保留句末问号/句号，仅剥离成对引号与反引号）
 _REWRITE_STRIP_CHARS = " \t\r\n`'\"“”‘’「」『』"
 
-# 改写器拒绝/元解释异常输出特征（命中则安全回退到用户原问题）
+# 改写器拒绝/元解释异常输出特征（命中则安全回退到用户原问题或规则扩写）
 _REWRITE_REFUSAL_RE = re.compile(
-    r"^(?:抱歉|对不起|很抱歉|无法改写|无法重写|请问您|我无法)"
+    r"^(?:抱歉|对不起|很抱歉|无法改写|无法重写|无法扩写|请问您|我无法)"
+)
+
+# D19 both 路线部分降级时（SQL 有数但文档重试耗尽仍低分）注入到 context 的防幻觉约束
+_BOTH_KB_DEGRADED_CONTEXT = (
+    "（知识库经多次检索仍未命中与该问题相关的制度或标准文档。"
+    "请仅客观陈述下方【数据库查询结果】中的实际业务数据，并明确告知用户知识库中未查到对应的制度标准或阈值，"
+    "不要臆造标准，也不要输出任何 [n] 引用编号。）"
 )
 
 
@@ -229,6 +247,8 @@ async def rewrite(state: AgentState, config: dict) -> dict:
     return {
         "history": history,
         "rewritten": rewritten,
+        # D19：首轮检索词初始值等于规范问句；后续重试仅修改 retrieval_query，确保 rewritten 始终干净
+        "retrieval_query": rewritten,
         "usage": _add_usage(state, usage),
         "timings": _add_timing(state, "rewrite", elapsed_ms),
         "trace": ["rewrite"],
@@ -236,27 +256,122 @@ async def rewrite(state: AgentState, config: dict) -> dict:
 
 
 # ---------------------------------------------------------------
-async def expand_query(state: AgentState, config: dict) -> dict:
-    """重试查询扩写节点（仅由 grade 重试分支触发，之后直接进入 retrieve）。
+def _rule_expand_query(base: str, retry: int, tried_queries: set[str] | None = None) -> str:
+    """确定性规则扩写：按重试轮次递进追加不同维度的制度检索提示词，确保每次重试查询词互不重复。"""
+    clean_base = (base or "").strip()
+    tried = tried_queries or set()
+    idx = min(max(retry, 1) - 1, len(_RETRY_EXPANSION_HINTS) - 1)
+    hint = _RETRY_EXPANSION_HINTS[idx]
+    candidate = clean_base if hint in clean_base else f"{clean_base} {hint}".strip()
 
-    设计原因（拆出独立节点、不回流到 rewrite / route_node）：
-    1. 避免重试时重复消耗 rewrite 和 route_node 的 LLM Token；
-    2. 避免追加制度关键词后把原本的 `both` 路线误改判成 `kb`（防止路由漂移丢弃已查好的 sql_result）；
-    3. 按重试轮次递进追加不同维度的检索提示词，提升二次召回覆盖率。
+    # 若恰好与历史已试查询重合，则依次尝试另一组提示词，避免空转浪费一次检索
+    if candidate in tried:
+        for alt_hint in _RETRY_EXPANSION_HINTS:
+            alt = clean_base if alt_hint in clean_base else f"{clean_base} {alt_hint}".strip()
+            if alt not in tried:
+                return alt
+    return candidate
+
+
+def _clean_expanded_query(
+    raw: str | None,
+    *,
+    tried_queries: set[str],
+    max_len: int = 120,
+) -> str | None:
+    """清洗自反思扩写 LLM 输出；若为空、过长、拒绝输出或与已尝试过的检索词重复，则返回 None 触发规则回退。"""
+    cleaned = _clean_rewritten(raw, fallback="", max_len=max_len)
+    if not cleaned:
+        return None
+    normalized_tried = {re.sub(r"\s+", " ", q.strip()) for q in tried_queries if q}
+    normalized_cur = re.sub(r"\s+", " ", cleaned.strip())
+    if normalized_cur in normalized_tried:
+        return None
+    return cleaned
+
+
+async def expand_query(state: AgentState, config: dict) -> dict:
+    """重试自反思查询扩写节点（仅由 grade 重试分支触发，之后直接进入 retrieve）。
+
+    D19 架构升级要点：
+    1. **语义与检索解耦**：只更新 `retrieval_query`，绝不覆写 `rewritten`，避免扩写噪声污染最终回答与 Checkpointer 记忆；
+    2. **不回流 rewrite / route_node**：省掉重复路由 Token，并防止 `both` 路线在扩写后漂移成 `kb`；
+    3. **支持 hybrid / llm / rule 三种策略**：
+       - `hybrid`（默认）：第 1 次重试调用 LLM 结合上一轮低分诊断做自反思术语改写，第 2 次起走规则递进兜底，兼顾召回质量与延迟；
+       - `llm`：每轮重试均尝试 LLM 自反思改写，失败或重复时自动回退规则扩写；
+       - `rule`：纯规则递进追加提示词，零 Token、适合离线测试与极速降级。
     """
     t0 = time.perf_counter()
     emit = _emit(config)
     retry = max(int(state.get("retry", 1)), 1)
-    base = (state.get("rewritten") or state["query"]).strip()
 
-    # 按重试轮次挑选不同的扩写词组，避免多次重试反复追加同一段文本
-    hint = _RETRY_EXPANSION_HINTS[min(retry - 1, len(_RETRY_EXPANSION_HINTS) - 1)]
-    expanded = base if hint in base else f"{base} {hint}"
+    # 原始规范问题保持纯净；prev_query 是上一轮实际送去检索的查询词
+    orig_question = (state.get("rewritten") or state["query"]).strip()
+    prev_query = (state.get("retrieval_query") or orig_question).strip()
+    grade_history = list(state.get("grade_history") or [])
+    tried_queries = {orig_question, prev_query} | {
+        str(rec.get("query") or "").strip() for rec in grade_history if rec.get("query")
+    }
+
+    strategy = (settings.expand_strategy or "hybrid").strip().lower()
+    if strategy not in ("hybrid", "llm", "rule"):
+        strategy = "hybrid"
+
+    use_llm = strategy == "llm" or (strategy == "hybrid" and retry == 1)
+    usage = {"token_in": 0, "token_out": 0}
+    expand_source: ExpandSource = "rule"
+    expanded = ""
+
+    if use_llm:
+        last_record = grade_history[-1] if grade_history else {}
+        prev_score = float(last_record.get("top_score", 0.0))
+        prev_sources_list = last_record.get("top_sources") or []
+        prev_sources = "、".join(prev_sources_list) if prev_sources_list else "（未命中任何片段）"
+        try:
+            text, usage = await chat(
+                prompts.EXPAND_QUERY_TEMPLATE.format(
+                    question=orig_question,
+                    prev_query=prev_query,
+                    prev_score=prev_score,
+                    threshold=settings.grade_threshold,
+                    prev_sources=prev_sources,
+                ),
+                system=prompts.EXPAND_QUERY_SYSTEM,
+                temperature=0.2,
+                max_tokens=settings.expand_max_tokens,
+            )
+            cleaned = _clean_expanded_query(text, tried_queries=tried_queries)
+            if cleaned:
+                expanded = cleaned
+                expand_source = "llm"
+            else:
+                logger.warning("自反思扩写输出无效或重复（%r），降级走规则扩写", text)
+                expanded = _rule_expand_query(prev_query, retry, tried_queries)
+                expand_source = "fallback"
+        except Exception as exc:
+            logger.warning("自反思扩写 LLM 调用失败（%s），降级走规则扩写", type(exc).__name__)
+            expanded = _rule_expand_query(prev_query, retry, tried_queries)
+            expand_source = "fallback"
+    else:
+        # 规则模式或 hybrid 第 2 次重试：以原问题/上轮检索词递进扩写，避免重复并控制延迟
+        base_for_rule = prev_query if strategy == "rule" else orig_question
+        expanded = _rule_expand_query(base_for_rule, retry, tried_queries)
+        expand_source = "rule"
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    emit({"type": "step", "name": "expand_query", "retry": retry, "ms": elapsed_ms})
+    emit(
+        {
+            "type": "step",
+            "name": "expand_query",
+            "retry": retry,
+            "source": expand_source,
+            "query": expanded,
+            "ms": elapsed_ms,
+        }
+    )
     return {
-        "rewritten": expanded,
+        "retrieval_query": expanded,
+        "usage": _add_usage(state, usage),
         "timings": _add_timing(state, "expand_query", elapsed_ms),
         "trace": ["expand_query"],
     }
@@ -441,10 +556,14 @@ def route_selector(state: AgentState) -> Route:
 
 # ---------------------------------------------------------------
 async def retrieve(state: AgentState, config: dict) -> dict:
-    """知识库混合检索节点（向量 + 关键词 RRF + Rerank）。"""
+    """知识库混合检索节点（向量 + 关键词 RRF + Rerank）。
+
+    优先使用独立的 `retrieval_query`（首轮等于 `rewritten`，重试轮为 `expand_query` 产出），
+    保证检索词迭代不影响下游生成与多轮记忆里的规范问句 `rewritten`。
+    """
     t0 = time.perf_counter()
     emit = _emit(config)
-    question = state.get("rewritten") or state["query"]
+    question = (state.get("retrieval_query") or state.get("rewritten") or state["query"]).strip()
 
     try:
         items = await rag_retrieve(question, top_k=settings.retrieve_top_k)
@@ -530,33 +649,112 @@ async def merge(state: AgentState, config: dict) -> dict:
 
 # ---------------------------------------------------------------
 async def grade(state: AgentState, config: dict) -> dict:
-    """检索质量判定：分数太低就触发重试（走 expand_query → retrieve），最多 settings.max_retry 次。
+    """检索质量判定：分数低于阈值则触发自反思重试（expand_query → retrieve），最多 settings.max_retry 次。
 
-    这是 LangGraph 相对普通 Chain 的核心价值——有环、有状态、能自反思。
+    D19 关键升级：
+    1. 明确区分三种质检结论（grade_result）：
+       - `pass`：最高分 >= grade_threshold，检索达标；
+       - `retry`：低分且未达 max_retry，清空旧 retrieved/citations 后回环重试；
+       - `exhausted`：满额重试后仍低于阈值，强制跳出循环转 generate 执行拒答或部分降级（不再误报为 "pass"）。
+    2. 写入 `grade_history` 与 `timings["grade"]`，记录每轮检索词、最高分、来源摘要和决策，便于自反思与评测观测。
     """
+    t0 = time.perf_counter()
     emit = _emit(config)
     route_name = state.get("route", "kb")
-    retry = state.get("retry", 0)
+    retry = int(state.get("retry", 0))
 
     if route_name in ("sql", "direct"):
-        return {"grade_action": "pass", "trace": ["grade"]}
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        return {
+            "grade_action": "pass",
+            "grade_result": "pass",
+            "timings": _add_timing(state, "grade", elapsed_ms),
+            "trace": ["grade"],
+        }
 
     retrieved = state.get("retrieved") or []
-    top_score = max((float(c.get("score", 0)) for c in retrieved), default=0.0)
+    top_score = max((float(c.get("score", 0.0)) for c in retrieved), default=0.0)
+    threshold = float(settings.grade_threshold)
+    active_query = (state.get("retrieval_query") or state.get("rewritten") or state["query"]).strip()
 
-    if top_score < settings.grade_threshold and retry < settings.max_retry:
-        emit({"type": "step", "name": "grade", "result": "retry", "score": round(top_score, 3)})
+    # 提取前 2 条来源标签，写入反思记录（重试清空 retrieved 后，expand_query 仍能看见上轮为何偏题）
+    top_sources: list[str] = []
+    for item in retrieved[:2]:
+        doc_name = str(item.get("doc_name") or "").strip()
+        section = str(item.get("section_path") or "").strip()
+        label = f"{doc_name}·{section}" if (doc_name and section) else (doc_name or section)
+        if label:
+            top_sources.append(label)
+
+    history = list(state.get("grade_history") or [])
+
+    if top_score < threshold and retry < settings.max_retry:
+        result: GradeResult = "retry"
+        record: GradeRecord = {
+            "attempt": retry,
+            "query": active_query,
+            "top_score": round(top_score, 4),
+            "threshold": threshold,
+            "retrieved_count": len(retrieved),
+            "top_sources": top_sources,
+            "result": result,
+        }
+        history.append(record)
+        elapsed_ms = int((time.perf_counter() - t0) * 1000)
+        emit(
+            {
+                "type": "step",
+                "name": "grade",
+                "result": result,
+                "retry": retry + 1,
+                "score": round(top_score, 3),
+                "threshold": threshold,
+                "ms": elapsed_ms,
+            }
+        )
         # 重试前同步清空 retrieved 与 citations，防止上一轮低质量引用残留
         return {
             "retry": retry + 1,
             "retrieved": [],
             "citations": [],
             "grade_action": "retry",
+            "grade_result": result,
+            "grade_history": history,
+            "timings": _add_timing(state, "grade", elapsed_ms),
             "trace": ["grade"],
         }
 
-    emit({"type": "step", "name": "grade", "result": "pass", "score": round(top_score, 3)})
-    return {"grade_action": "pass", "trace": ["grade"]}
+    # 区分“真正达标（pass）”与“重试耗尽被迫放行（exhausted）”
+    result = "exhausted" if top_score < threshold else "pass"
+    record = {
+        "attempt": retry,
+        "query": active_query,
+        "top_score": round(top_score, 4),
+        "threshold": threshold,
+        "retrieved_count": len(retrieved),
+        "top_sources": top_sources,
+        "result": result,
+    }
+    history.append(record)
+    elapsed_ms = int((time.perf_counter() - t0) * 1000)
+    emit(
+        {
+            "type": "step",
+            "name": "grade",
+            "result": result,
+            "retry": retry,
+            "score": round(top_score, 3),
+            "threshold": threshold,
+            "ms": elapsed_ms,
+        }
+    )
+    return {
+        "grade_action": "pass",
+        "grade_result": result,
+        "grade_history": history,
+        "timings": _add_timing(state, "grade", elapsed_ms),
+        "trace": ["grade"],
+    }
 
 
 def grade_selector(state: AgentState) -> GradeAction:
@@ -603,10 +801,11 @@ async def generate(state: AgentState, config: dict) -> dict:
 
     # 4. 知识库路由的检索层硬拒答兜底：召回为空或重试后最高分仍低于阈值，直接短路，不进 LLM 防幻觉
     retrieved = state.get("retrieved") or []
+    kb_degraded = False
     if route_name == "kb":
         refuse_flag, top_score = should_refuse(retrieved)
         if refuse_flag:
-            emit({"type": "step", "name": "refuse", "score": round(top_score, 3)})
+            emit({"type": "step", "name": "refuse", "reason": "kb_low_score", "score": round(top_score, 3)})
             emit({"type": "token", "text": REFUSAL_ANSWER})
             return {
                 "answer": REFUSAL_ANSWER,
@@ -615,9 +814,47 @@ async def generate(state: AgentState, config: dict) -> dict:
                 "trace": ["generate"],
             }
 
-    context = prompts.build_context(retrieved)
+    # 5. D19 both 路线降级保护：区分“双败硬拒答”与“SQL 成功 + 文档低分部分降级”
+    sql_ok = bool(sql_result and sql_result.get("ok"))
+    if route_name == "both":
+        kb_refuse_flag, kb_top_score = should_refuse(retrieved)
+        if kb_refuse_flag and not sql_ok:
+            # 5a. 双源均未命中：若 SQL 只是缺必要参数，优先反问补参；否则直接硬拒答防幻觉
+            if clarify_question:
+                emit({"type": "step", "name": "clarify", "reason": "both_kb_empty_need_clarify"})
+                emit({"type": "token", "text": clarify_question})
+                return {
+                    "answer": clarify_question,
+                    "citations": [],
+                    "kb_degraded": True,
+                    "timings": _add_timing(state, "generate", 0),
+                    "trace": ["generate"],
+                }
+            emit({"type": "step", "name": "refuse", "reason": "both_failed", "score": round(kb_top_score, 3)})
+            emit({"type": "token", "text": REFUSAL_ANSWER})
+            return {
+                "answer": REFUSAL_ANSWER,
+                "citations": [],
+                "kb_degraded": True,
+                "timings": _add_timing(state, "generate", 0),
+                "trace": ["generate"],
+            }
+        if kb_refuse_flag and sql_ok:
+            # 5b. 部分降级：SQL 有真实数据，但文档经重试仍低分 -> 丢弃垃圾文档与引用，仅基于 SQL 回答并提示无制度依据
+            kb_degraded = True
+            retrieved = []
+            emit(
+                {
+                    "type": "step",
+                    "name": "degrade",
+                    "reason": "kb_low_score_sql_only",
+                    "score": round(kb_top_score, 3),
+                }
+            )
+
+    context = _BOTH_KB_DEGRADED_CONTEXT if kb_degraded else prompts.build_context(retrieved)
     sql_block = "（无）"
-    if sql_result and sql_result.get("ok"):
+    if sql_ok and sql_result:
         raw_range = sql_result.get("range")
         if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
             r_start, r_end = raw_range[0], raw_range[1]
@@ -637,7 +874,12 @@ async def generate(state: AgentState, config: dict) -> dict:
             f"区间 {range_text}）\n"
             + metric_tool.summarize_rows(sql_result)
         )
+    elif route_name == "both" and clarify_question:
+        # 5c. both 路线文档达标但 SQL 缺参：先答制度规则，并在末尾提示补充查询参数
+        sql_block = f"（业务数据暂未查询，缺少必要参数；请在回答完制度规则后，附带礼貌追问：{clarify_question}）"
 
+    # 生成阶段始终读取干净的 rewritten（不含 expand_query 扩写词）
+    clean_question = (state.get("rewritten") or state["query"]).strip()
     messages = [
         {"role": "system", "content": prompts.ANSWER_SYSTEM},
         {
@@ -646,7 +888,7 @@ async def generate(state: AgentState, config: dict) -> dict:
                 history=state.get("history") or "（无）",
                 context=context,
                 sql_block=sql_block,
-                question=state.get("rewritten") or state["query"],
+                question=clean_question,
             ),
         },
     ]
@@ -663,17 +905,26 @@ async def generate(state: AgentState, config: dict) -> dict:
     except Exception as exc:
         msg = f"生成回答时出错：{exc}"
         emit({"type": "error", "message": msg})
-        return {"answer": "".join(answer_parts), "error": msg, "trace": ["generate"]}
+        err_delta: dict = {"answer": "".join(answer_parts), "error": msg, "trace": ["generate"]}
+        if kb_degraded:
+            err_delta["citations"] = []
+            err_delta["kb_degraded"] = True
+        return err_delta
 
     answer = "".join(answer_parts)
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
     emit({"type": "step", "name": "generate", "ms": elapsed_ms})
-    return {
+    out_delta: dict = {
         "answer": answer,
         "usage": _add_usage(state, usage),
         "timings": _add_timing(state, "generate", elapsed_ms),
         "trace": ["generate"],
     }
+    if kb_degraded:
+        # 同步清空 State 中的低分 citations，让下游 verify 自动清除任何潜在的幻觉编号 [1]
+        out_delta["citations"] = []
+        out_delta["kb_degraded"] = True
+    return out_delta
 
 
 # ---------------------------------------------------------------

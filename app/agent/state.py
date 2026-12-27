@@ -16,6 +16,21 @@ Route = Literal["kb", "sql", "both", "direct"]
 RouteSource = Literal["rule", "llm", "fallback"]
 AfterRetrieveBranch = Literal["text2sql", "merge"]
 GradeAction = Literal["pass", "retry"]
+# D19：区分质检真实结论，避免满额重试仍低分时对外误报为 "pass"
+GradeResult = Literal["pass", "retry", "exhausted"]
+ExpandSource = Literal["llm", "rule", "fallback"]
+
+
+class GradeRecord(TypedDict, total=False):
+    """单次检索质量评估（grade）快照，用于追踪自反思重试全过程与评测观测。"""
+
+    attempt: int            # 第几次检索（0=首轮，1=第1次重试，2=第2次重试）
+    query: str              # 本轮实际用于检索的查询词（retrieval_query）
+    top_score: float        # 本轮检索最高置信度（0~1）
+    threshold: float        # 判定阈值（settings.grade_threshold）
+    retrieved_count: int    # 本轮召回片段数
+    top_sources: list[str]  # 本轮排名前列的来源标签，供 LLM 反思为什么偏题
+    result: GradeResult     # pass（达标）/ retry（低分重试）/ exhausted（满额仍未达标）
 
 
 class Turn(TypedDict, total=False):
@@ -94,7 +109,8 @@ class AgentState(TypedDict, total=False):
     turns: Annotated[list[Turn], _append_or_trim_turns] # 跨轮持久化对话记忆（滑动窗口，默认最近 6 轮）
 
     # ---- 中间态 ----
-    rewritten: str                                      # 指代消解 / 重试扩写后的查询问题
+    rewritten: str                                      # 指代消解后的规范问题（专供路由、最终回答与跨轮记忆，禁止被重试扩写污染）
+    retrieval_query: str                                # 专供知识库检索与重试扩写迭代使用的查询词（与 rewritten 解耦）
     route: Route                                        # 四分类路由结果（注意：节点名不能也叫 route）
     route_source: RouteSource | Literal[""]             # 路由决策来源：rule（规则短路）/ llm / fallback（兜底）
     clarify_question: str                               # 参数不全时反问
@@ -102,7 +118,10 @@ class AgentState(TypedDict, total=False):
     sql_result: dict | None                             # 语义层查询结果
     citations: list[Citation]
     retry: int                                          # 重试次数，上限 settings.max_retry
-    grade_action: GradeAction | Literal[""]             # pass / retry，给条件边用
+    grade_action: GradeAction | Literal[""]             # pass / retry，给条件边分支路由使用
+    grade_result: GradeResult | Literal[""]             # pass（真达标）/ retry（重试）/ exhausted（重试耗尽，转拒答或降级）
+    grade_history: list[GradeRecord]                    # 每轮质检的分数、查询词与决策轨迹（D19 自反思可观测性）
+    kb_degraded: bool                                   # both 路线文档满额重试仍低分时的部分降级标记
 
     # ---- 输出与可观测性 ----
     answer: str
