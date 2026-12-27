@@ -32,8 +32,10 @@ def initial_state(question: str, history: str = "") -> dict:
     """每轮都要显式重置中间态。
 
     LangGraph 的 checkpointer 会按 thread_id 累积状态，如果只传 query，
-    上一轮的 citations / sql_result / retry 会漏到这一轮，出现"新问题带着旧答案"。
-    这里把可变字段全部覆盖一遍，是最省心的做法。
+    上一轮的 citations / sql_result / retry / trace 会漏到这一轮，出现"新问题带着旧答案"。
+    这里把可变字段全部覆盖一遍，是最省心的做法：
+    - 普通字段直接覆盖为空值；
+    - `trace` 传入 `[]` 会触发 `_append_or_reset_trace` Reducer 的显式清零分支。
     """
     return {
         "query": question,
@@ -50,6 +52,7 @@ def initial_state(question: str, history: str = "") -> dict:
         "error": None,
         "usage": {"token_in": 0, "token_out": 0},
         "timings": {},
+        "trace": [],
     }
 
 
@@ -147,7 +150,8 @@ async def chat_stream(payload: ChatRequest, request: Request):
             initial_state(payload.question, history),
             config={
                 "configurable": {"thread_id": session_id, "emit": emit},
-                "recursion_limit": 12,
+                # 最长路径（both 走 8 步 + 2 轮重试各 4 步 = 16 步），给足 20 步防止合法重试触发 GraphRecursionError
+                "recursion_limit": 20,
             },
         )
 
@@ -206,6 +210,7 @@ async def chat_stream(payload: ChatRequest, request: Request):
                     "route": result.get("route"),
                     "usage": usage,
                     "timings": result.get("timings"),
+                    "trace": result.get("trace") or [],
                     "latency_ms": latency,
                 }
             )
@@ -238,7 +243,8 @@ async def chat_once(payload: ChatRequest, request: Request):
         initial_state(payload.question, history),
         config={
             "configurable": {"thread_id": payload.session_id or str(uuid.uuid4())},
-            "recursion_limit": 12,
+            # 与流式接口保持一致：both + 2 次重试最多 16 步，设 20 既不误伤合法重试又能防死循环
+            "recursion_limit": 20,
         },
     )
     return {
@@ -248,4 +254,5 @@ async def chat_once(payload: ChatRequest, request: Request):
         "sql_result": result.get("sql_result"),
         "usage": result.get("usage"),
         "timings": result.get("timings"),
+        "trace": result.get("trace") or [],
     }

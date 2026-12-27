@@ -82,7 +82,7 @@ async def main() -> None:
         try:
             out = await graph.ainvoke(
                 initial_state(case["q"], ""),
-                config={"configurable": {"thread_id": str(uuid.uuid4())}, "recursion_limit": 12},
+                config={"configurable": {"thread_id": str(uuid.uuid4())}, "recursion_limit": 20},
             )
         except Exception as exc:  # noqa: BLE001
             out = {"answer": f"[ERROR] {exc}", "route": "", "citations": [], "usage": {}}
