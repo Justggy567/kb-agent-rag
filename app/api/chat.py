@@ -42,6 +42,7 @@ def initial_state(question: str, history: str = "") -> dict:
         "history": history,
         "rewritten": "",
         "route": "kb",
+        "route_source": "",
         "clarify_question": "",
         "retrieved": [],
         "sql_result": None,
@@ -208,6 +209,7 @@ async def chat_stream(payload: ChatRequest, request: Request):
                     "type": "done",
                     "session_id": session_id,
                     "route": result.get("route"),
+                    "route_source": result.get("route_source") or "",
                     "usage": usage,
                     "timings": result.get("timings"),
                     "trace": result.get("trace") or [],
@@ -250,6 +252,7 @@ async def chat_once(payload: ChatRequest, request: Request):
     return {
         "answer": result.get("answer"),
         "route": result.get("route"),
+        "route_source": result.get("route_source") or "",
         "citations": result.get("citations"),
         "sql_result": result.get("sql_result"),
         "usage": result.get("usage"),

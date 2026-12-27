@@ -630,10 +630,13 @@ async def main() -> None:
     print("D16 LangGraph 基础（State / Reducer / 节点 / 条件边 / 解耦重试环）离线验收测试")
     print("=" * 94)
 
-    c1 = run_check1_topology_and_mermaid()
-    c2 = await run_check2_state_and_checkpointer()
-    c3 = await run_check3_four_routes()
-    c4 = await run_check4_retry_loop_decoupling()
+    # D16 专注验证图拓扑、状态隔离与重试环（通过 Mock nodes.chat 断言节点调用次数与 Token 累加）；
+    # D17 默认开启 hybrid 规则快车道会短路部分路由 LLM 调用，因此这里固定以 llm 策略运行 D16 离线测试。
+    with patch.object(settings, "route_strategy", "llm"):
+        c1 = run_check1_topology_and_mermaid()
+        c2 = await run_check2_state_and_checkpointer()
+        c3 = await run_check3_four_routes()
+        c4 = await run_check4_retry_loop_decoupling()
 
     sections = [
         ("【验收 1 · 图拓扑编译、命名冲突复现与 Mermaid 修复（建议 1）】", c1),

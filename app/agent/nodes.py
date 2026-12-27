@@ -1,18 +1,97 @@
 """图里的每个节点。每个节点只做一件事，返回要合并进 State 的增量（Delta）。"""
 from __future__ import annotations
 
+import logging
+import re
 import time
 
 from app.agent import prompts
-from app.agent.state import AfterRetrieveBranch, AgentState, GradeAction, Route
+from app.agent.state import AfterRetrieveBranch, AgentState, GradeAction, Route, RouteSource
 from app.agent.tools import metric_tool
 from app.config import settings
 from app.llm import chat
 from app.rag.ask import REFUSAL_ANSWER, build_citations, should_refuse, verify_citations
 from app.rag.retriever import retrieve as rag_retrieve
+from app.semantic.metrics import match_metric_by_alias
+
+logger = logging.getLogger(__name__)
 
 # 合法四分类路由集合，用于路由节点输出清洗与条件边兜底
 _VALID_ROUTES: set[str] = {"kb", "sql", "both", "direct"}
+
+# 路由标签首尾常见噪声字符（标点、中英文引号、Markdown 星号/反引号、冒号等）
+_ROUTE_EDGE_STRIP_CHARS = " \t\r\n`'\"“”‘’「」『』【】[]()（）*#：:。.,，!！?？;；-"
+
+# 使用英文负向环视 (?<![a-z]) / (?![a-z]) 替代 \b：
+# Python3 正则默认 Unicode，中文也属于 \w，导致 "分类是sql。" 中 \b 失效；
+# 改用负向环视既能识别紧贴中文的标签，又不会误把 "mysql"/"bidirectional" 里的子串切出来
+_ROUTE_TOKEN_RE = re.compile(r"(?<![a-z])(kb|sql|both|direct)(?![a-z])", re.IGNORECASE)
+
+# 去除空白与常见标点，用于纯闲聊的整句锚定匹配
+_DIRECT_STRIP_RE = re.compile(r"[\s,，.。!！?？~～、;；:：'\"“”‘’()（）]+")
+
+# 纯闲聊/寒暄/感谢/自我介绍整句正则（必须整句命中，严禁子串匹配，防 "你好，查下上月销售额" 被误杀）
+_DIRECT_EXACT_RE = re.compile(
+    r"^(?:"
+    r"(?:你好|您好|哈喽|嗨|hello|hi|hey|早上好|早安|上午好|中午好|下午好|晚上好|在吗|在不在)"
+    r"(?:呀|啊|哦|嘛|呢)?|"
+    r"(?:(?:明白了|知道了|懂了|好的|收到|ok|okay)?(?:非常|十分|太|多)?"
+    r"(?:谢谢|感谢)(?:你|您)?(?:呀|啊|哦|啦|了)?)|"
+    r"(?:thanks?|thankyou|明白了|知道了|懂了|好的|收到|ok|okay)(?:呀|啊|哦|啦|了)?|"
+    r"(?:再见|拜拜|回见|回头见|下次见|bye|goodbye|886)(?:呀|啦)?|"
+    r"(?:(?:你好|您好)?(?:请问)?(?:你是谁|你叫什么(?:名字)?|介绍一下你自己|"
+    r"你能(?:帮我)?做什么|你会做什么|你有什么功能|怎么使用你|怎么用你))"
+    r")$",
+    re.IGNORECASE,
+)
+
+# 知识库制度/标准/口径/审批/能力边界特征
+_KB_SIGNAL_RE = re.compile(
+    r"第[一二三四五六七八九十百零〇0-9]+[条款章节]|"
+    r"规定|规范|制度|流程|细则|手册|数据字典|"
+    r"审批|由谁审批|分几档|阈值|标准|口径|门槛|判定条件|分级|"
+    r"怎么划分|如何划分|按什么.{0,6}划分|用哪个单价|怎么算|如何计算|计算公式|计算方式|"
+    r"退货窗口|窗口期|无理由退货|退货政策|退货申请|"
+    r"红色预警|橙色预警|黄色预警|库存预警|预警分级|"
+    r"超标|达标|合规|还能受理|不予受理|能算出|能不能算"
+)
+
+# 显式“按某规范/标准去查数”引导词（排除“按什么标准/根据哪条标准”这类纯制度发问）
+_BOTH_PREFIX_RE = re.compile(
+    r"(?:按|按照|依据|根据|参照)(?!什么|哪).{0,14}(?:标准|规范|制度|规则|阈值|口径|分级|时效)"
+)
+
+# 显式“实际数值与标准/阈值对照”问法（如“有没有超过审批阈值”、“是否达标”）
+_BOTH_COMPARE_RE = re.compile(
+    r"(?:有没有|是否|有无|有没有达到|是否达到|是否超过|有没有超过|超没超|超过了).{0,10}"
+    r"(?:阈值|标准|规范|门槛|窗口|上限|下限|预警|红线)|"
+    r"(?:是否达标|是否超标|达不达标|超不超标)"
+)
+
+# 数据库实体/记录实例枚举词（必须查业务表行数据才能回答；有意排除“哪个部门/由谁审批”等制度问法）
+_DATA_ENTITY_ENUM_RE = re.compile(
+    r"哪些(?:订单|商品|产品|客户|承运商|品类|区域|国家|城市|员工)|"
+    r"哪个(?:区域|品类|国家|城市|客户|商品|产品|承运商|员工)|"
+    r"哪几个(?:区域|品类|国家|城市|客户|商品|承运商)|"
+    r"有几家|几家(?:客户|承运商|公司)?|"
+    r"多少张(?:订单)?|多少单|多少笔|多少个?(?:订单|商品|客户)|"
+    r"有多少(?:商品|订单|客户|逾期|超期)|"
+    r"分别(?:是|为)多少|实际(?:值|是|为|多少)"
+)
+
+# 统计聚合 / 排名 / 趋势特征（注意：单独出现“最高/最长”可能问规则如“最长退货窗口”，不可单独触发 both）
+_DATA_STAT_RE = re.compile(
+    r"top\s*\d+|前\s*[0-9一二两三四五六七八九十]+\s*[名个家条位]?|"
+    r"排名前|排名|趋势|分布|占比|环比|同比|"
+    r"最高|最低|最多|最少|最长|最短|平均|合计|总计|总额|一共多少",
+    re.IGNORECASE,
+)
+
+# 补充实时快照类时间词（其余完整时间表达式直接复用 D15 的 metric_tool.resolve_time_hint）
+_NOW_TIME_RE = re.compile(r"当前|现在|目前")
+
+# 跨语义边界词：既常涉文档定义又常涉查库筛选（如“再订货点”“毛利率”），规则层不擅自短路 sql，交给 LLM 细判
+_BORDERLINE_SQL_BLOCK_RE = re.compile(r"再订货点|毛利率")
 
 # 检索重试各轮次的递进扩写提示词（避免第 1、2 次重试重复拼接同一段后缀）
 _RETRY_EXPANSION_HINTS: tuple[str, ...] = (
@@ -106,33 +185,165 @@ async def expand_query(state: AgentState, config: dict) -> dict:
 
 
 # ---------------------------------------------------------------
+def _clean_route(raw: str | None) -> Route | None:
+    """清洗 LLM 返回的四分类路由标签，容忍标点、引号、Markdown 与前缀说明。
+
+    设计取舍：
+    1. 去首尾噪点后精确命中白名单，O(1) 返回；
+    2. 若夹杂说明文字（如 "分类是sql。"、"**both**"），用英文边界正则提取所有合法标签：
+       - 去重后恰好只有 1 个标签 -> 采信；
+       - 命中 0 个或多个互斥标签（如 "不是 kb 而是 sql"）-> 视为存在歧义，返回 None 走兜底策略。
+    """
+    if not raw or not isinstance(raw, str):
+        return None
+
+    stripped = raw.strip().strip(_ROUTE_EDGE_STRIP_CHARS).lower()
+    if stripped in _VALID_ROUTES:
+        return stripped  # type: ignore[return-value]
+
+    matches = {m.group(1).lower() for m in _ROUTE_TOKEN_RE.finditer(raw)}
+    if len(matches) == 1:
+        return next(iter(matches))  # type: ignore[return-value]
+    return None
+
+
+def _extract_route_signals(question: str) -> dict[str, bool]:
+    """抽取问题的制度信号、数据查询信号与双意图信号（供规则快车道与启发式兜底共享）。"""
+    return {
+        "kb": bool(_KB_SIGNAL_RE.search(question)),
+        "both_prefix": bool(_BOTH_PREFIX_RE.search(question)),
+        "both_compare": bool(_BOTH_COMPARE_RE.search(question)),
+        "entity_enum": bool(_DATA_ENTITY_ENUM_RE.search(question)),
+        "stat": bool(_DATA_STAT_RE.search(question)),
+        # 直接复用 D13 语义层指标别名表与 D15 时间解析器，避免在路由层重复维护第二套词表
+        "has_metric": match_metric_by_alias(question) is not None,
+        "has_time": (
+            metric_tool.resolve_time_hint(question) is not None
+            or bool(_NOW_TIME_RE.search(question))
+        ),
+        "borderline": bool(_BORDERLINE_SQL_BLOCK_RE.search(question)),
+    }
+
+
+def _rule_route(question: str) -> Route | None:
+    """高精确率规则快车道（Precision 优先，宁可放行给 LLM 也绝不误杀）。
+
+    返回值语义：
+    - 返回 Route：100% 高置信度命中，直接 0ms / 0 Token 短路；
+    - 返回 None：存在跨语义冲突、边界词或长尾表达，放行给 LLM Few-Shot 分类器判断。
+    """
+    q = (question or "").strip()
+    if not q:
+        return "direct"
+
+    # 层 1：纯闲聊/感谢/自我介绍整句锚定短路
+    compact = _DIRECT_STRIP_RE.sub("", q)
+    if compact and _DIRECT_EXACT_RE.match(compact):
+        return "direct"
+
+    sig = _extract_route_signals(q)
+
+    # 层 2：显式双意图（制度依据 + 查库实例 / 实际值与阈值对照）-> both
+    has_concrete_data = sig["entity_enum"] or sig["stat"] or sig["has_metric"] or sig["has_time"]
+    if sig["both_prefix"] and has_concrete_data:
+        return "both"
+    if sig["both_compare"] and (sig["entity_enum"] or sig["has_metric"] or sig["stat"]):
+        return "both"
+    if sig["kb"] and sig["entity_enum"]:
+        return "both"
+
+    # 层 3：单边高置信度纯制度问法 -> kb（无时间范围、无统计排名、无实体枚举）
+    if sig["kb"] and not sig["entity_enum"] and not sig["stat"] and not sig["has_time"]:
+        return "kb"
+
+    # 遇到跨边界词（如“再订货点”“毛利率”），不擅自短路 sql，交给 LLM 结合上下文语义判断
+    if sig["borderline"]:
+        return None
+
+    # 层 4：单边高置信度纯经营数据查询 -> sql（零制度特征，且具备指标/时间/统计组合）
+    if not sig["kb"]:
+        if sig["has_metric"] and (sig["has_time"] or sig["stat"] or sig["entity_enum"] or "多少" in q):
+            return "sql"
+        if sig["has_time"] and (sig["stat"] or sig["entity_enum"]):
+            return "sql"
+
+    # 其余所有模糊/交叉/长尾问题：不硬猜，交给 LLM
+    return None
+
+
+def _fallback_route(question: str) -> Route:
+    """启发式兜底路由：仅在 LLM 异常/输出无法解析或纯规则模式未命中时启用，替代无脑硬编码 'kb'。"""
+    rule_hit = _rule_route(question)
+    if rule_hit is not None:
+        return rule_hit
+
+    sig = _extract_route_signals((question or "").strip())
+    has_data = sig["entity_enum"] or sig["stat"] or sig["has_time"] or sig["has_metric"]
+    if sig["kb"] and has_data:
+        return "both"
+    if has_data and not sig["kb"]:
+        return "sql"
+    return "kb"
+
+
+# ---------------------------------------------------------------
 async def route(state: AgentState, config: dict) -> dict:
-    """四分类路由节点：将问题分流到 kb / sql / both / direct 四条路线。"""
+    """四分类路由节点：支持 hybrid（规则先跑+LLM）/ llm（纯LLM）/ rule（纯规则）三种策略。
+
+    执行顺序（默认 hybrid）：
+    1. 规则快车道 `_rule_route()`：高置信度直接 0ms / 0 Token 短路；
+    2. LLM Few-Shot 分类 + `_clean_route()` 脏输出清洗；
+    3. LLM 异常或输出歧义时走 `_fallback_route()` 启发式兜底，并记录 `route_source` 便于评测观测。
+    """
     t0 = time.perf_counter()
     emit = _emit(config)
+    question = (state.get("rewritten") or state["query"]).strip()
+    strategy = (settings.route_strategy or "hybrid").strip().lower()
+    if strategy not in ("hybrid", "llm", "rule"):
+        strategy = "hybrid"
+
     label: Route = "kb"
+    source: RouteSource = "fallback"
     usage = {"token_in": 0, "token_out": 0}
 
-    try:
-        text, usage = await chat(
-            prompts.ROUTE_TEMPLATE.format(
-                history=state.get("history") or "（无历史）",
-                question=state.get("rewritten") or state["query"],
-            ),
-            system=prompts.ROUTE_SYSTEM,
-            temperature=0,
-            max_tokens=8,
-        )
-        cleaned = text.strip().lower()
-        if cleaned in _VALID_ROUTES:
-            label = cleaned  # type: ignore[assignment]
-    except Exception:
-        label = "kb"
+    # 阶段 1：规则快车道（hybrid / rule 模式先跑；llm 模式跳过，便于做 A/B 消融对照）
+    rule_hit = _rule_route(question) if strategy in ("hybrid", "rule") else None
+    if rule_hit is not None:
+        label = rule_hit
+        source = "rule"
+    elif strategy == "rule":
+        label = _fallback_route(question)
+        source = "fallback"
+    else:
+        # 阶段 2：LLM Few-Shot 分类 + `_clean_route` 容错清洗
+        try:
+            text, usage = await chat(
+                prompts.ROUTE_TEMPLATE.format(
+                    history=state.get("history") or "（无历史）",
+                    question=question,
+                ),
+                system=prompts.ROUTE_SYSTEM,
+                temperature=0,
+                max_tokens=settings.route_max_tokens,
+            )
+            cleaned = _clean_route(text)
+            if cleaned is not None:
+                label = cleaned
+                source = "llm"
+            else:
+                logger.warning("路由 LLM 输出异常无法解析：%r，降级走启发式兜底", text)
+                label = _fallback_route(question)
+                source = "fallback"
+        except Exception as exc:
+            logger.warning("路由 LLM 调用异常（%s），降级走启发式兜底", type(exc).__name__)
+            label = _fallback_route(question)
+            source = "fallback"
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    emit({"type": "route", "route": label})
+    emit({"type": "route", "route": label, "source": source})
     return {
         "route": label,
+        "route_source": source,
         "usage": _add_usage(state, usage),
         "timings": _add_timing(state, "route", elapsed_ms),
         "trace": ["route_node"],

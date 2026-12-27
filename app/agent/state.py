@@ -11,6 +11,7 @@ from typing import Annotated, Literal, TypedDict
 
 # 精确路由与分支字面量类型：供条件边路由函数标注返回值，兼顾静态检查与图拓扑自文档化
 Route = Literal["kb", "sql", "both", "direct"]
+RouteSource = Literal["rule", "llm", "fallback"]
 AfterRetrieveBranch = Literal["text2sql", "merge"]
 GradeAction = Literal["pass", "retry"]
 
@@ -56,6 +57,7 @@ class AgentState(TypedDict, total=False):
     # ---- 中间态 ----
     rewritten: str                                      # 指代消解 / 重试扩写后的查询问题
     route: Route                                        # 四分类路由结果（注意：节点名不能也叫 route）
+    route_source: RouteSource | Literal[""]             # 路由决策来源：rule（规则短路）/ llm / fallback（兜底）
     clarify_question: str                               # 参数不全时反问
     retrieved: list[dict]                               # 知识库召回
     sql_result: dict | None                             # 语义层查询结果

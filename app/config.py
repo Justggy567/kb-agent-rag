@@ -42,6 +42,10 @@ class Settings(BaseSettings):
     retrieve_top_k: int = 6
     grade_threshold: float = 0.35
 
+    # 路由（D17：支持规则快车道 + LLM 混合分流及消融实验）
+    route_strategy: str = "hybrid"       # hybrid（规则先跑+LLM兜底）/ llm（纯LLM）/ rule（纯规则+启发式兜底）
+    route_max_tokens: int = 16           # 路由分类最大输出 token（留余量防 "路由：direct" 被半截切断）
+
     # 其他
     upload_dir: str = "./data/uploads"
     max_retry: int = 2
