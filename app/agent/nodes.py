@@ -128,6 +128,7 @@ async def text2sql(state: AgentState, config: dict) -> dict:
     except Exception as exc:
         result = {"ok": False, "error": f"查询执行失败：{exc}"}
 
+    clarify_question = ""
     if result.get("ok"):
         emit({"type": "sql", "sql": result["sql"], "metric": result["metric"]})
         emit(
@@ -140,11 +141,24 @@ async def text2sql(state: AgentState, config: dict) -> dict:
                 "range": result.get("range"),
             }
         )
+    elif result.get("need_clarify"):
+        # 缺必要参数（如时间范围）时推送专门的 clarify 事件，由 generate 节点短路反问
+        clarify_question = result.get("clarify_question") or result.get("error") or ""
+        emit(
+            {
+                "type": "clarify",
+                "question": clarify_question,
+                "missing": result.get("missing") or [],
+            }
+        )
     else:
         emit({"type": "sql_error", "message": result.get("error", "查询失败")})
 
     return {
         "sql_result": result,
+        "clarify_question": clarify_question,
+        # 累加槽位抽取 LLM 调用的 token 用量，避免 SQL 路线评测成本漏算
+        "usage": _add_usage(state, result.get("usage") or {}),
         "timings": {**(state.get("timings") or {}), "text2sql": int((time.perf_counter() - t0) * 1000)},
     }
 
@@ -208,6 +222,16 @@ async def generate(state: AgentState, config: dict) -> dict:
         emit({"type": "token", "text": answer})
         return {"answer": answer}
 
+    # 缺必要参数追问短路（如 SQL 路线裸问"销售额是多少"未给时间区间，直接礼貌反问）
+    clarify_question = (state.get("clarify_question") or "").strip()
+    if route_name == "sql" and clarify_question:
+        emit({"type": "step", "name": "clarify"})
+        emit({"type": "token", "text": clarify_question})
+        return {
+            "answer": clarify_question,
+            "timings": {**(state.get("timings") or {}), "generate": 0},
+        }
+
     # SQL 查不到东西，也没检索到文档
     if route_name == "sql" and sql_result and not sql_result.get("ok"):
         answer = sql_result.get("error") or "这个问题暂时查不到数据。"
@@ -230,10 +254,23 @@ async def generate(state: AgentState, config: dict) -> dict:
     context = prompts.build_context(retrieved)
     sql_block = "（无）"
     if sql_result and sql_result.get("ok"):
+        raw_range = sql_result.get("range")
+        if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+            r_start, r_end = raw_range[0], raw_range[1]
+            if r_start and r_end:
+                range_text = f"{r_start} 至 {r_end}"
+            elif r_start:
+                range_text = f"{r_start} 起"
+            elif r_end:
+                range_text = f"截至 {r_end}"
+            else:
+                range_text = "不限"
+        else:
+            range_text = "不限"
         sql_block = (
             f"指标：{sql_result['metric']['name']}"
             f"（单位 {sql_result['metric']['unit'] or '-'}，"
-            f"区间 {sql_result.get('range') or '不限'}）\n"
+            f"区间 {range_text}）\n"
             + metric_tool.summarize_rows(sql_result)
         )
 
