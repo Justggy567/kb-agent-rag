@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import calendar
 import json
+import logging
 import re
 import time
 from datetime import date, datetime, timedelta
@@ -16,12 +17,17 @@ from app.agent.tools import sql_guard
 from app.db import pool, ro_pool
 from app.llm import chat_json
 from app.semantic.metrics import (
+    DIMS,
     DOMAINS,
     METRIC_BY_CODE,
     METRICS,
     Metric,
     catalog_text,
+    match_metric_by_alias,
+    normalize_alias_text,
 )
+
+logger = logging.getLogger(__name__)
 
 SLOT_SYSTEM = """你是企业数据查询的"语义解析器"，只输出 JSON，不写 SQL。
 
@@ -99,7 +105,25 @@ def resolve_time_hint(question: str, today: date | None = None) -> tuple[date, d
 # 指标加载：数据库为准，代码里的 METRICS 只作兜底
 # 这样加指标只要往 metrics 表插一行，不用改代码、不用发版
 # ---------------------------------------------------------------
-_cache: dict = {"at": 0.0, "list": [], "by_code": {}}
+METRICS_CACHE_TTL_SECONDS = 60.0
+_cache: dict = {"at": 0.0, "list": [], "by_code": {}, "source": "empty"}
+
+
+def clear_metrics_cache() -> None:
+    """手动清空指标缓存（用于热更新、测试或强制重载）。"""
+    _cache.update(at=0.0, list=[], by_code={}, source="empty")
+
+
+def get_metrics_cache_info() -> dict:
+    """返回缓存元信息，便于观测当前是否命中 DB 缓存。"""
+    now = time.time()
+    age = round(now - _cache["at"], 2) if _cache["at"] else None
+    return {
+        "source": _cache["source"],
+        "count": len(_cache["list"]),
+        "age_seconds": age,
+        "ttl_seconds": METRICS_CACHE_TTL_SECONDS,
+    }
 
 
 def _row_to_metric(row) -> Metric:
@@ -111,12 +135,24 @@ def _row_to_metric(row) -> Metric:
                 return json.loads(value)
             except json.JSONDecodeError:
                 return []
-        return value
+        return list(value)
+
+    name = row["name"]
+    name_norm = normalize_alias_text(name)
+    seen_alias: set[str] = set()
+    aliases: list[str] = []
+    for raw in _json(row["aliases"]):
+        text = str(raw or "").strip()
+        norm = normalize_alias_text(text)
+        if not norm or norm == name_norm or norm in seen_alias:
+            continue
+        seen_alias.add(norm)
+        aliases.append(text)
 
     return Metric(
         code=row["code"],
-        name=row["name"],
-        aliases=[a for a in _json(row["aliases"]) if a != row["name"]],
+        name=name,
+        aliases=aliases,
         domain=row["domain"],
         expr=row["expr"],
         unit=row["unit"] or "",
@@ -126,9 +162,18 @@ def _row_to_metric(row) -> Metric:
     )
 
 
-async def load_metrics() -> tuple[list[Metric], dict[str, Metric]]:
+async def load_metrics(
+    *,
+    force_reload: bool = False,
+) -> tuple[list[Metric], dict[str, Metric]]:
+    """优先读取数据库 metrics 表并缓存 60 秒；库异常或为空时告警并回退代码内置指标（不污染缓存）。"""
     now = time.time()
-    if _cache["list"] and now - _cache["at"] < 60:
+    if (
+        not force_reload
+        and _cache["list"]
+        and _cache["source"] == "db"
+        and now - _cache["at"] < METRICS_CACHE_TTL_SECONDS
+    ):
         return _cache["list"], _cache["by_code"]
 
     try:
@@ -138,29 +183,36 @@ async def load_metrics() -> tuple[list[Metric], dict[str, Metric]]:
                           allowed_dims, description
                    FROM metrics ORDER BY code"""
             )
-        items = [_row_to_metric(r) for r in rows]
-        if items:
-            _cache.update(at=now, list=items, by_code={m.code: m for m in items})
-            return items, _cache["by_code"]
-    except Exception:
-        pass
+        items: list[Metric] = []
+        for r in rows:
+            m = _row_to_metric(r)
+            if m.domain not in DOMAINS:
+                logger.warning("跳过 metrics 表中的非法指标 %s：未知 domain=%r", m.code, m.domain)
+                continue
+            bad_dims = [d for d in m.allowed_dims if d not in DIMS.get(m.domain, {})]
+            if bad_dims:
+                logger.warning(
+                    "metrics 表中指标 %s（域=%s）含未定义维度 %s，将在运行时自动过滤",
+                    m.code,
+                    m.domain,
+                    bad_dims,
+                )
+            items.append(m)
 
-    _cache.update(at=now, list=METRICS, by_code=METRIC_BY_CODE)
+        if items:
+            by_code = {m.code: m for m in items}
+            _cache.update(at=now, list=items, by_code=by_code, source="db")
+            return items, by_code
+
+        logger.warning("metrics 表为空，回退代码内置指标（请先执行 python -m scripts.seed_metrics）")
+    except Exception as exc:
+        logger.warning("加载 metrics 表失败，回退代码内置指标：%s", exc)
+
+    # 降级时不写 60s DB 缓存，避免数据库恢复或刚 seed 后继续读到旧兜底
     return METRICS, METRIC_BY_CODE
 
 
-# ---------------------------------------------------------------
-# 指标匹配：先别名精确命中，命中不了再问模型
-# ---------------------------------------------------------------
-def match_metric_by_alias(question: str, items: list[Metric] | None = None) -> Metric | None:
-    best: tuple[int, Metric] | None = None
-    for metric in items or METRICS:
-        for alias in [metric.name, *metric.aliases]:
-            if alias and alias in question:
-                score = len(alias)
-                if best is None or score > best[0]:
-                    best = (score, metric)
-    return best[1] if best else None
+# match_metric_by_alias 已收拢至 app.semantic.metrics，此处保留导入兼容旧调用方
 
 
 def compile_sql(
