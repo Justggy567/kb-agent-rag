@@ -4,9 +4,10 @@ from __future__ import annotations
 import logging
 import re
 import time
+from datetime import date
 
 from app.agent import prompts
-from app.agent.state import AfterRetrieveBranch, AgentState, GradeAction, Route, RouteSource
+from app.agent.state import AfterRetrieveBranch, AgentState, GradeAction, Route, RouteSource, Turn
 from app.agent.tools import metric_tool
 from app.config import settings
 from app.llm import chat
@@ -99,6 +100,66 @@ _RETRY_EXPANSION_HINTS: tuple[str, ...] = (
     "条款 细则 阈值 审批",
 )
 
+# 改写器常见冗余前缀（LLM 偶尔输出 "改写后的问题：..." 等说明性抬头）
+_REWRITE_PREFIX_RE = re.compile(
+    r"^(?:改写后的(?:完整)?问题|重写后的(?:完整)?问题|完整问题|改写结果|重写结果|改写|输出|问题)\s*[:：]\s*"
+)
+
+# 改写器首尾噪点引号与空白（保留句末问号/句号，仅剥离成对引号与反引号）
+_REWRITE_STRIP_CHARS = " \t\r\n`'\"“”‘’「」『』"
+
+# 改写器拒绝/元解释异常输出特征（命中则安全回退到用户原问题）
+_REWRITE_REFUSAL_RE = re.compile(
+    r"^(?:抱歉|对不起|很抱歉|无法改写|无法重写|请问您|我无法)"
+)
+
+
+def _is_direct_chitchat(question: str) -> bool:
+    """判断是否为纯寒暄/感谢/自我介绍整句（供 rewrite 零成本短路与规则快车道共享）。"""
+    compact = _DIRECT_STRIP_RE.sub("", (question or "").strip())
+    return bool(compact and _DIRECT_EXACT_RE.match(compact))
+
+
+def _clean_rewritten(raw: str | None, fallback: str, max_len: int = 200) -> str:
+    """清洗查询改写器 LLM 输出，容忍引号、Markdown 代码块、冗余前缀与多行解释。
+
+    兜底策略：输出为空、疑似拒绝解释或异常过长（超出 max_len）时，一律安全回退到用户原问题 `fallback`。
+    """
+    if not raw or not isinstance(raw, str):
+        return fallback
+
+    # 1. 过滤 Markdown 代码块围栏，提取有效文本行
+    lines = [
+        line.strip()
+        for line in raw.strip().splitlines()
+        if line.strip() and not line.strip().startswith("```")
+    ]
+    if not lines:
+        return fallback
+
+    # 2. 剥离第一行可能存在的 "改写后的问题：" 前缀；若第一行仅有前缀，则顺取下一行
+    candidate = _REWRITE_PREFIX_RE.sub("", lines[0]).strip()
+    if not candidate and len(lines) > 1:
+        candidate = _REWRITE_PREFIX_RE.sub("", lines[1]).strip()
+
+    # 3. 剥离首尾中英文引号、反引号与空白
+    candidate = candidate.strip(_REWRITE_STRIP_CHARS).strip()
+    if not candidate or len(candidate) > max_len or _REWRITE_REFUSAL_RE.match(candidate):
+        return fallback
+    return candidate
+
+
+def _resolve_history(state: AgentState) -> str:
+    """统一读取多轮历史文本：优先使用 Checkpointer 持久化的 `turns`，缺省时兼容外部传入的 `history`。"""
+    turns = state.get("turns") or []
+    if turns:
+        return prompts.format_turns(
+            turns,
+            max_turns=settings.history_max_turns,
+            max_chars=settings.history_turn_max_chars,
+        )
+    return (state.get("history") or "").strip()
+
 
 def _emit(config: dict):
     """从运行时 config['configurable'] 取出推送回调，避免把不可序列化函数塞进 State。"""
@@ -123,33 +184,50 @@ def _add_timing(state: AgentState, node_name: str, elapsed_ms: int) -> dict:
 
 # ---------------------------------------------------------------
 async def rewrite(state: AgentState, config: dict) -> dict:
-    """首轮指代消解节点：结合多轮对话历史，把省略主语/代词的提问改写为独立完整问题。
+    """首轮指代消解节点：结合 Checkpointer 持久化的多轮记忆，把省略主语/时间的提问改写为独立完整问题。
 
-    注意：检索失败时的查询扩写已拆到独立节点 `expand_query`，
-    这样本节点每轮对话只执行一次，避免重试时重复调用指代消解 LLM。
+    设计细节：
+    1. 优先读取 `state["turns"]`（由 AsyncPostgresSaver 按 thread_id 跨轮恢复），缺省时兼容外部传入 `history`；
+    2. 首轮无历史，或纯寒暄/感谢整句直接 0ms / 0 Token 短路，不调用改写 LLM；
+    3. 注入 `today` 与上轮实际查询时间区间，并用 `_clean_rewritten()` 做脏输出兜底保护；
+    4. 检索失败时的查询扩写已拆到独立节点 `expand_query`，本节点每轮只跑一次。
     """
     t0 = time.perf_counter()
     emit = _emit(config)
     query = state["query"]
-    history = state.get("history") or ""
+    history = _resolve_history(state)
 
     rewritten = query
     usage = {"token_in": 0, "token_out": 0}
 
-    if history.strip():
+    if history and not _is_direct_chitchat(query):
         try:
             text, usage = await chat(
-                prompts.REWRITE_TEMPLATE.format(history=history, question=query),
+                prompts.REWRITE_TEMPLATE.format(
+                    today=date.today().isoformat(),
+                    history=history,
+                    question=query,
+                ),
                 system=prompts.REWRITE_SYSTEM,
                 temperature=0,
             )
-            rewritten = text.strip().strip('"') or query
-        except Exception:
+            rewritten = _clean_rewritten(text, fallback=query)
+        except Exception as exc:
+            logger.warning("多轮改写 LLM 调用失败（%s），回退使用原始提问", type(exc).__name__)
             rewritten = query
 
     elapsed_ms = int((time.perf_counter() - t0) * 1000)
-    emit({"type": "step", "name": "rewrite", "ms": elapsed_ms})
+    emit(
+        {
+            "type": "step",
+            "name": "rewrite",
+            "ms": elapsed_ms,
+            "rewritten": rewritten,
+            "changed": rewritten != query,
+        }
+    )
     return {
+        "history": history,
         "rewritten": rewritten,
         "usage": _add_usage(state, usage),
         "timings": _add_timing(state, "rewrite", elapsed_ms),
@@ -237,8 +315,7 @@ def _rule_route(question: str) -> Route | None:
         return "direct"
 
     # 层 1：纯闲聊/感谢/自我介绍整句锚定短路
-    compact = _DIRECT_STRIP_RE.sub("", q)
-    if compact and _DIRECT_EXACT_RE.match(compact):
+    if _is_direct_chitchat(q):
         return "direct"
 
     sig = _extract_route_signals(q)
@@ -601,18 +678,50 @@ async def generate(state: AgentState, config: dict) -> dict:
 
 # ---------------------------------------------------------------
 async def verify(state: AgentState, config: dict) -> dict:
-    """引用编号校验：兼容全角/多编号，越界与零来源幻觉直接剔除，并保留原始 ref 防前端卡片错位。"""
+    """引用编号校验 + 本轮记忆写回（全图唯一通向 END 的出口节点）。
+
+    两项职责：
+    1. 引用编号校验：兼容全角/多编号，越界与零来源幻觉直接剔除，并保留原始 ref 防前端卡片错位；
+    2. 跨轮记忆写回：无致命错误且回答非空时，将本轮结构化 Turn 追加到 `turns`（由滑动窗口 Reducer 自动裁剪到最近 6 轮），
+       随后由 LangGraph Checkpointer 持久化到 PostgreSQL，供同一 thread_id 下一轮自动继承。
+    """
     answer = state.get("answer") or ""
     citations = state.get("citations") or []
 
     # 流式场景保留原编号（renumber=False），避免正文跳字；每条保留的 citation 携带对应 ref 供前端渲染
     checked = verify_citations(answer, citations, renumber=False)
+    final_answer = checked["answer"]
 
     if checked["dropped"]:
         _emit(config)({"type": "step", "name": "verify", "dropped": checked["dropped"]})
 
-    return {
-        "answer": checked["answer"],
+    delta: dict = {
+        "answer": final_answer,
         "citations": checked["citations"],
         "trace": ["verify"],
     }
+
+    # 仅在正常完成且回答非空时写入会话记忆，避免失败报错污染后续多轮改写
+    if not state.get("error") and final_answer.strip():
+        max_chars = max(int(settings.history_turn_max_chars), 50)
+        summary = final_answer.strip()
+        if len(summary) > max_chars:
+            summary = summary[:max_chars].rstrip() + "…"
+
+        sql_result = state.get("sql_result")
+        sql_range: list[str | None] | None = None
+        if isinstance(sql_result, dict) and sql_result.get("ok"):
+            raw_range = sql_result.get("range")
+            if isinstance(raw_range, (list, tuple)) and len(raw_range) == 2:
+                sql_range = [raw_range[0], raw_range[1]]
+
+        turn: Turn = {
+            "user": state.get("query") or "",
+            "rewritten": state.get("rewritten") or state.get("query") or "",
+            "assistant": summary,
+            "route": state.get("route") or "",
+            "sql_range": sql_range,
+        }
+        delta["turns"] = [turn]
+
+    return delta

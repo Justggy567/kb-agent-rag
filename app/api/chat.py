@@ -10,6 +10,7 @@ from fastapi import APIRouter, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
+from app.config import settings
 from app.db import pool
 
 router = APIRouter(prefix="/api", tags=["chat"])
@@ -28,16 +29,16 @@ def _sse(event: dict) -> str:
     return f"data: {json.dumps(event, ensure_ascii=False)}\n\n"
 
 
-def initial_state(question: str, history: str = "") -> dict:
-    """每轮都要显式重置中间态。
+def initial_state(question: str, history: str = "", *, reset_turns: bool = False) -> dict:
+    """构造单轮图入口状态：显式重置临时中间态，同时保留 Checkpointer 跨轮记忆。
 
-    LangGraph 的 checkpointer 会按 thread_id 累积状态，如果只传 query，
-    上一轮的 citations / sql_result / retry / trace 会漏到这一轮，出现"新问题带着旧答案"。
-    这里把可变字段全部覆盖一遍，是最省心的做法：
-    - 普通字段直接覆盖为空值；
-    - `trace` 传入 `[]` 会触发 `_append_or_reset_trace` Reducer 的显式清零分支。
+    设计说明（三种状态更新语义）：
+    1. 临时中间态（citations / sql_result / retrieved / retry 等）：每轮显式清零，防“新问题带着旧答案”；
+    2. 单轮累加态（trace）：传入 `[]` 触发 `_append_or_reset_trace` 的显式清零分支；
+    3. 跨轮记忆态（turns）：默认**不传该键**（利用 `AgentState(total=False)`），让 LangGraph 自动从
+       `AsyncPostgresSaver` 继承同一 `thread_id` 上一轮持久化的滑动窗口记忆；仅在 `reset_turns=True` 时显式清空。
     """
-    return {
+    state: dict = {
         "query": question,
         "history": history,
         "rewritten": "",
@@ -55,30 +56,93 @@ def initial_state(question: str, history: str = "") -> dict:
         "timings": {},
         "trace": [],
     }
+    if reset_turns:
+        state["turns"] = []
+    return state
 
 
-async def _load_history(session_id: str, limit: int = 6) -> str:
+def _parse_session_uuid(session_id: str) -> uuid.UUID:
+    """校验 session_id 为合法 UUID，避免非法参数直接穿透到数据库抛 500。"""
+    try:
+        return uuid.UUID(session_id)
+    except (ValueError, TypeError) as exc:
+        raise HTTPException(status_code=400, detail="无效的 session_id，需要标准 UUID 格式") from exc
+
+
+async def _ensure_session(session_id: str | None, default_title: str) -> str:
+    """确保会话记录存在于 `sessions` 表（幂等建会话，供流式与非流式接口共用）。"""
+    title = (default_title or "新会话")[:20]
+    if not session_id:
+        async with pool().acquire() as conn:
+            sid = await conn.fetchval(
+                "INSERT INTO sessions (title) VALUES ($1) RETURNING id",
+                title,
+            )
+        return str(sid)
+
+    uid = _parse_session_uuid(session_id)
+    async with pool().acquire() as conn:
+        await conn.execute(
+            "INSERT INTO sessions (id, title) VALUES ($1, $2) ON CONFLICT (id) DO NOTHING",
+            uid,
+            title,
+        )
+    return str(uid)
+
+
+async def _load_history(session_id: str, limit: int | None = None) -> str:
+    """从业务 `messages` 表加载最近 N 轮对话文本（作为 Checkpointer 无快照时的兜底恢复源）。
+
+    默认拉取 `settings.history_max_turns * 2` 条消息（6 轮 = 12 条），并按 `(created_at DESC, id DESC)` 稳定排序。
+    """
+    effective_limit = limit if limit is not None else max(int(settings.history_max_turns), 1) * 2
+    max_chars = max(int(settings.history_turn_max_chars), 50)
+    uid = _parse_session_uuid(session_id)
+
     async with pool().acquire() as conn:
         rows = await conn.fetch(
             """SELECT role, content FROM messages
-               WHERE session_id = $1 ORDER BY created_at DESC LIMIT $2""",
-            session_id,
-            limit,
+               WHERE session_id = $1
+               ORDER BY created_at DESC, id DESC
+               LIMIT $2""",
+            uid,
+            effective_limit,
         )
     rows = list(reversed(rows))
     if not rows:
         return ""
     name = {"user": "用户", "assistant": "助手"}
-    return "\n".join(f"{name.get(r['role'], r['role'])}：{(r['content'] or '')[:200]}" for r in rows)
+    lines: list[str] = []
+    for r in rows:
+        text = (r["content"] or "").strip()
+        if len(text) > max_chars:
+            text = text[:max_chars].rstrip() + "…"
+        lines.append(f"{name.get(r['role'], r['role'])}：{text}")
+    return "\n".join(lines)
+
+
+async def _load_fallback_history(graph, session_id: str) -> str:
+    """优先信赖 Checkpointer 持久化的 `turns`；仅当该 thread 尚无 checkpoint 记忆时，才回源查 `messages` 表。
+
+    这样正常走 PostgreSQL Checkpointer 时无需重复查库，而在本地降级 MemorySaver 重启或访问旧会话时仍能无缝衔接。
+    """
+    try:
+        snapshot = await graph.aget_state({"configurable": {"thread_id": session_id}})
+        if snapshot and (snapshot.values or {}).get("turns"):
+            return ""
+    except Exception:
+        pass
+    return await _load_history(session_id)
 
 
 async def _save(session_id: str, role: str, content: str, **extra) -> None:
+    uid = _parse_session_uuid(session_id)
     async with pool().acquire() as conn:
         await conn.execute(
             """INSERT INTO messages (session_id, role, content, citations, route,
                                      token_in, token_out, latency_ms, trace_id)
                VALUES ($1, $2, $3, $4::jsonb, $5, $6, $7, $8, $9)""",
-            session_id,
+            uid,
             role,
             content,
             json.dumps(extra.get("citations")) if extra.get("citations") else None,
@@ -102,11 +166,12 @@ async def create_session(payload: SessionCreate | None = None):
 
 @router.get("/sessions/{session_id}/messages")
 async def list_messages(session_id: str):
+    uid = _parse_session_uuid(session_id)
     async with pool().acquire() as conn:
         rows = await conn.fetch(
             """SELECT role, content, citations, route, created_at
-               FROM messages WHERE session_id = $1 ORDER BY created_at""",
-            uuid.UUID(session_id),
+               FROM messages WHERE session_id = $1 ORDER BY created_at, id""",
+            uid,
         )
     return {
         "items": [
@@ -122,23 +187,34 @@ async def list_messages(session_id: str):
     }
 
 
+@router.get("/sessions/{session_id}/memory")
+async def get_session_memory(session_id: str, request: Request):
+    """查看 LangGraph Checkpointer 中该会话当前持久化的滑动窗口记忆（便于调试与答辩演示）。"""
+    uid = str(_parse_session_uuid(session_id))
+    graph = request.app.state.graph
+    ck = getattr(request.app.state, "checkpointer", None)
+    snapshot = await graph.aget_state({"configurable": {"thread_id": uid}})
+    values = (snapshot.values or {}) if snapshot else {}
+    turns = values.get("turns") or []
+    ck_id = ((snapshot.config or {}).get("configurable") or {}).get("checkpoint_id") if snapshot else None
+    return {
+        "session_id": uid,
+        "checkpointer": type(ck).__name__ if ck is not None else "none",
+        "checkpoint_id": ck_id,
+        "max_turns": settings.history_max_turns,
+        "turn_count": len(turns),
+        "turns": turns,
+    }
+
+
 @router.post("/chat/stream")
 async def chat_stream(payload: ChatRequest, request: Request):
-    """SSE 接口。事件类型：step / route / sources / sql / data / token / error / done。"""
+    """SSE 接口。事件类型：session / step / route / sources / sql / data / clarify / token / citations / error / done。"""
     graph = request.app.state.graph
     t0 = time.perf_counter()
 
-    session_id = payload.session_id
-    if not session_id:
-        async with pool().acquire() as conn:
-            session_id = str(
-                await conn.fetchval(
-                    "INSERT INTO sessions (title) VALUES ($1) RETURNING id",
-                    payload.question[:20],
-                )
-            )
-
-    history = await _load_history(session_id)
+    session_id = await _ensure_session(payload.session_id, payload.question[:20])
+    fallback_history = await _load_fallback_history(graph, session_id)
     await _save(session_id, "user", payload.question)
 
     queue: asyncio.Queue[dict] = asyncio.Queue()
@@ -148,7 +224,7 @@ async def chat_stream(payload: ChatRequest, request: Request):
 
     async def run() -> dict:
         return await graph.ainvoke(
-            initial_state(payload.question, history),
+            initial_state(payload.question, fallback_history),
             config={
                 "configurable": {"thread_id": session_id, "emit": emit},
                 # 最长路径（both 走 8 步 + 2 轮重试各 4 步 = 16 步），给足 20 步防止合法重试触发 GraphRecursionError
@@ -208,6 +284,7 @@ async def chat_stream(payload: ChatRequest, request: Request):
                 {
                     "type": "done",
                     "session_id": session_id,
+                    "rewritten": result.get("rewritten") or "",
                     "route": result.get("route"),
                     "route_source": result.get("route_source") or "",
                     "usage": usage,
@@ -235,27 +312,49 @@ async def chat_stream(payload: ChatRequest, request: Request):
 
 @router.post("/chat")
 async def chat_once(payload: ChatRequest, request: Request):
-    """非流式版本，评测脚本用这个跑批更省事。"""
+    """非流式版本：同样持久化会话与多轮记忆，便于评测脚本与多轮 API 联调。"""
     graph = request.app.state.graph
-    history = ""
-    if payload.session_id:
-        history = await _load_history(payload.session_id)
+    t0 = time.perf_counter()
+
+    session_id = await _ensure_session(payload.session_id, payload.question[:20])
+    fallback_history = await _load_fallback_history(graph, session_id)
+    await _save(session_id, "user", payload.question)
 
     result = await graph.ainvoke(
-        initial_state(payload.question, history),
+        initial_state(payload.question, fallback_history),
         config={
-            "configurable": {"thread_id": payload.session_id or str(uuid.uuid4())},
+            "configurable": {"thread_id": session_id},
             # 与流式接口保持一致：both + 2 次重试最多 16 步，设 20 既不误伤合法重试又能防死循环
             "recursion_limit": 20,
         },
     )
+
+    latency = int((time.perf_counter() - t0) * 1000)
+    usage = result.get("usage") or {}
+    final_answer = result.get("answer") or ""
+    citations = result.get("citations") or []
+
+    await _save(
+        session_id,
+        "assistant",
+        final_answer,
+        citations=citations,
+        route=result.get("route"),
+        token_in=usage.get("token_in"),
+        token_out=usage.get("token_out"),
+        latency_ms=latency,
+    )
+
     return {
-        "answer": result.get("answer"),
+        "session_id": session_id,
+        "rewritten": result.get("rewritten") or "",
+        "answer": final_answer,
         "route": result.get("route"),
         "route_source": result.get("route_source") or "",
-        "citations": result.get("citations"),
+        "citations": citations,
         "sql_result": result.get("sql_result"),
-        "usage": result.get("usage"),
+        "usage": usage,
         "timings": result.get("timings"),
         "trace": result.get("trace") or [],
+        "latency_ms": latency,
     }

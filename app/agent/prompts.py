@@ -5,20 +5,28 @@ import re
 
 _LEADING_SECTION_TAG_RE = re.compile(r"^【[^】]+】\s*\n?")
 
-REWRITE_SYSTEM = """你是查询重写器。把用户的口语化提问改写成完整、无指代、可独立理解的一句话。
+REWRITE_SYSTEM = """你是企业问答系统的查询重写器。结合【对话历史】，把用户本轮口语化或省略上下文的提问，改写成一句完整、无指代、可独立检索与查询的中文问题。
 
-规则：
-1. 省略主语的补上主语（结合对话历史）
-2. "它""这个""上面说的"这类指代替换成具体名词
-3. 不要扩写，不要解释，只输出改写后的问题
-4. 本来就是完整问题时，原样输出"""
+改写规则：
+1. 补全主语与指标：省略指标或业务实体时（如“那上个月呢”“哪几个品类最高”），结合最近一轮有效对话补全完整指标、主题与对象
+2. 继承或顺推时间区间：
+   - 本轮延续上轮数据查询但未给新时间（如上轮查“上月销售额”或“2026年11月销售额”，本轮问“哪几个品类最高”），必须显式带上同一时间区间（优先写出明确年月，如“2026年11月”）
+   - 本轮出现相对时间推移（如“那上上个月呢”“那前一个月呢”），或上轮已查过上个月、本轮又追问“那上个月呢”表示再往前推一个月时，结合今天日期与历史中的【实际查询时间区间】换算成明确年月（例如上轮查 2026年11月，再往前一个月即 2026年10月）
+   - 若上轮查的是“本月/今年/其他区间”，本轮说“那上个月呢”则改写为“上个月（对应明确年月）的<上轮指标>是多少？”
+3. 拼接缺参追问：若上一轮助手在反问缺失参数（如“请问要查询哪个时间范围的数据？”），本轮用户仅简短回答该参数（如“上个月”“华东区”），必须与用户上一轮原始诉求合并成完整问题
+4. 替换代词与指代：“它”“这个”“该标准”“上面说的”等替换为具体业务名词
+5. 话题切换严禁污染：若本轮本身已经是完整独立的新话题（例如从经营数据切换到制度规定“退货窗口是多久”，或纯寒暄），必须原样输出，绝不要强行带入上一轮的时间或指标
+6. 输出格式：只输出改写后的一句话本身，不要加引号、前缀说明、编号或任何解释"""
 
-REWRITE_TEMPLATE = """对话历史：
+REWRITE_TEMPLATE = """今天是 {today}。
+
+【对话历史（按时间从早到晚，仅保留最近若干轮）】
 {history}
 
-用户本轮问题：{question}
+【用户本轮问题】
+{question}
 
-输出改写后的完整问题："""
+请只输出改写后的完整一句话："""
 
 ROUTE_SYSTEM = """你是企业智能问答系统的意图路由器。根据用户当前问题，判断应该调用哪种工具回答，严格只输出一个英文单词。
 
@@ -57,7 +65,8 @@ ANSWER_SYSTEM = """你是企业知识库与经营数据的智能助手。回答�
 4. 如果文档给的是阈值/口径，数据库给的是实际值，要把两者对照着说（例如"标准为 15%，实际为 22%，超标"）
 5. 用简洁中文，需要时用列表，不要写"根据您提供的资料"这类废话"""
 
-ANSWER_TEMPLATE = """{history}
+ANSWER_TEMPLATE = """【对话历史】
+{history}
 
 【参考资料】
 {context}
@@ -74,6 +83,47 @@ CLARIFY_PROMPT = """用户问题缺少必要参数，无法查询。
 缺少：{missing}
 
 请用一句礼貌的中文反问，只问缺的东西（例如"请问要查询哪个时间范围的数据？"），不要解释，不要给示例。"""
+
+
+def format_turns(
+    turns: list[dict] | None,
+    max_turns: int | None = None,
+    max_chars: int = 300,
+) -> str:
+    """将 Checkpointer 持久化的结构化轮次列表渲染为紧凑的多轮对话历史文本。
+
+    设计细节：
+    1. 仅保留最近 `max_turns` 轮，避免长会话撑爆上下文窗口；
+    2. 对单轮助手回复按 `max_chars` 截断，兼顾信息完整与 Token 成本；
+    3. 显式附带上一轮改写结果与 SQL 实际查询时间区间，作为下一轮指代消解与时间继承的精确锚点。
+    """
+    if not turns:
+        return ""
+    window = turns[-max_turns:] if (max_turns and max_turns > 0) else turns
+    blocks: list[str] = []
+    for idx, turn in enumerate(window, start=1):
+        user_q = (turn.get("user") or "").strip()
+        rewritten = (turn.get("rewritten") or "").strip()
+        assistant_a = (turn.get("assistant") or "").strip()
+        if max_chars > 0 and len(assistant_a) > max_chars:
+            assistant_a = assistant_a[:max_chars].rstrip() + "…"
+
+        lines = [f"第 {idx} 轮："]
+        if rewritten and rewritten != user_q:
+            lines.append(f"用户：{user_q}（改写后：{rewritten}）")
+        else:
+            lines.append(f"用户：{user_q}")
+
+        sql_range = turn.get("sql_range")
+        if isinstance(sql_range, (list, tuple)) and len(sql_range) == 2 and any(sql_range):
+            r_start = sql_range[0] or "不限"
+            r_end = sql_range[1] or "不限"
+            lines.append(f"系统上下文：[实际查询时间区间：{r_start} 至 {r_end}]")
+
+        if assistant_a:
+            lines.append(f"助手：{assistant_a}")
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
 
 
 def build_context(retrieved: list[dict]) -> str:

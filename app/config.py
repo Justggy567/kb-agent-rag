@@ -46,6 +46,11 @@ class Settings(BaseSettings):
     route_strategy: str = "hybrid"       # hybrid（规则先跑+LLM兜底）/ llm（纯LLM）/ rule（纯规则+启发式兜底）
     route_max_tokens: int = 16           # 路由分类最大输出 token（留余量防 "路由：direct" 被半截切断）
 
+    # 多轮会话记忆与 Checkpointer（D18：滑动窗口控 Token + 启动超时防卡死）
+    history_max_turns: int = 6                 # 滑动窗口保留最近 N 轮对话（1 轮 = 1 问 + 1 答）
+    history_turn_max_chars: int = 300          # 单条助手回复写入记忆时的截断上限（留住日期与关键数字）
+    checkpointer_connect_timeout: float = 5.0  # AsyncPostgresSaver 连接池打开超时（秒）
+
     # 其他
     upload_dir: str = "./data/uploads"
     max_retry: int = 2

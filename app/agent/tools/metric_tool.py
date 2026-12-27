@@ -282,6 +282,11 @@ def resolve_time_hint(question: str, today: date | None = None) -> tuple[date, d
         return today - timedelta(days=n - 1), today
 
     # ---- 7. 常用相对单周期 ----
+    # 必须先判断“上上个月 / 上上月 / 再上个月”，避免被下方 `"上个月" in q` 子串误截胡成 -1 个月
+    if any(tok in q for tok in ("上上个月", "上上月", "再上个月", "再上月")):
+        prev2_y, prev2_m = _shift_months(today.year, today.month, -2)
+        return _month_range(prev2_y, prev2_m)
+
     if "上个月" in q or "上月" in q:
         prev_y, prev_m = _shift_months(today.year, today.month, -1)
         return _month_range(prev_y, prev_m)

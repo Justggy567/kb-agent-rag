@@ -9,11 +9,49 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, TypedDict
 
+from app.config import settings
+
 # 精确路由与分支字面量类型：供条件边路由函数标注返回值，兼顾静态检查与图拓扑自文档化
 Route = Literal["kb", "sql", "both", "direct"]
 RouteSource = Literal["rule", "llm", "fallback"]
 AfterRetrieveBranch = Literal["text2sql", "merge"]
 GradeAction = Literal["pass", "retry"]
+
+
+class Turn(TypedDict, total=False):
+    """单轮结构化对话记忆（由 Checkpointer 按 thread_id 跨轮持久化）。
+
+    除原始问答外，额外保留 `rewritten` 与 `sql_range` 两个关键锚点：
+    - `rewritten`：上一轮指代消解后的独立问题，方便下一轮准确继承主语与指标；
+    - `sql_range`：上一轮实际查库的时间区间 [start, end]，解决连续追问（如“那上个月呢”→“哪几个品类最高”）的时间继承。
+    """
+
+    user: str
+    rewritten: str
+    assistant: str
+    route: str
+    sql_range: list[str | None] | None
+
+
+def _append_or_trim_turns(
+    existing: list[Turn] | None,
+    update: list[Turn] | None,
+) -> list[Turn]:
+    """turns 字段专用滑动窗口 Reducer：自动追加并裁剪到最近 N 轮，防止长会话 Token 与 Checkpoint 膨胀。
+
+    更新语义约定：
+    - 入口 `initial_state()` **不传** `turns` 键（依赖 `total=False`）：自动继承 checkpointer 中该 thread_id 的历史；
+    - 传入 `None`：保持已有记忆不变；
+    - 传入 `[]`：显式清空该会话记忆（用于重置会话上下文）；
+    - 传入非空 list（由 `verify` 节点在每轮结束前写入本轮 `Turn`）：追加到尾部并按 `settings.history_max_turns` 裁剪。
+    """
+    if update is None:
+        return list(existing or [])
+    if len(update) == 0:
+        return []
+    max_turns = max(int(settings.history_max_turns), 1)
+    merged = [*(existing or []), *update]
+    return merged[-max_turns:]
 
 
 def _append_or_reset_trace(
@@ -50,9 +88,10 @@ class Citation(TypedDict, total=False):
 
 
 class AgentState(TypedDict, total=False):
-    # ---- 输入 ----
+    # ---- 输入与跨轮记忆 ----
     query: str                                          # 本轮原始问题
-    history: str                                        # 最近 3 轮对话，拼好的纯文本
+    history: str                                        # 渲染好的多轮历史纯文本（优先由 turns 生成，缺省时兼容外部传入）
+    turns: Annotated[list[Turn], _append_or_trim_turns] # 跨轮持久化对话记忆（滑动窗口，默认最近 6 轮）
 
     # ---- 中间态 ----
     rewritten: str                                      # 指代消解 / 重试扩写后的查询问题

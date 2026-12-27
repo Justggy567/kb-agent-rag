@@ -6,12 +6,14 @@ checkpointer 建表失败时自动降级到内存版，保证本地能起来（�
 """
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import logging
+import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -29,28 +31,64 @@ log = logging.getLogger("app")
 WEB_DIR = Path(__file__).resolve().parent.parent / "web"
 
 
-async def _make_checkpointer():
+def ensure_windows_selector_event_loop() -> None:
+    """Windows 兼容补丁：psycopg 3 异步驱动不支持 Windows 默认的 ProactorEventLoop。
+
+    必须在创建事件循环（如 `asyncio.run()` 或 `uvicorn` 启动）之前调用；
+    在 Linux / macOS（包括 Docker 容器内）为空操作。
+    """
+    if sys.platform == "win32":
+        policy = asyncio.get_event_loop_policy()
+        if not isinstance(policy, asyncio.WindowsSelectorEventLoopPolicy):
+            asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
+
+
+async def create_checkpointer():
+    """初始化 LangGraph Checkpointer（优先 PostgreSQL 持久化，不可用时安全降级 MemorySaver）。
+
+    工程细节：
+    1. 复用现有 PostgreSQL（不额外引入 Redis），多 worker 与进程重启后均可按 thread_id 恢复会话；
+    2. Windows 下提前检测 ProactorEventLoop，立即提示并降级，避免后台连接池卡死 30 秒；
+    3. `pool.open(wait=True, timeout=...)` 限时建连，任意异常均释放连接池防止资源泄漏。
+    """
+    from langgraph.checkpoint.memory import MemorySaver
+
+    if sys.platform == "win32":
+        loop = asyncio.get_running_loop()
+        if type(loop).__name__ == "ProactorEventLoop":
+            log.warning(
+                "当前运行在 Windows ProactorEventLoop，psycopg 3 异步连接池不兼容，已自动降级为 MemorySaver。"
+                "本地开发请使用 `python -m scripts.dev_server` 或先调用 ensure_windows_selector_event_loop()。"
+            )
+            return MemorySaver(), None
+
+    ck_pool = None
     try:
         from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
         from psycopg.rows import dict_row
         from psycopg_pool import AsyncConnectionPool
 
-        pool = AsyncConnectionPool(
+        ck_pool = AsyncConnectionPool(
             conninfo=settings.dsn,
             max_size=6,
             open=False,
             kwargs={"autocommit": True, "prepare_threshold": 0, "row_factory": dict_row},
         )
-        await pool.open()
-        saver = AsyncPostgresSaver(pool)
+        await ck_pool.open(wait=True, timeout=settings.checkpointer_connect_timeout)
+        saver = AsyncPostgresSaver(ck_pool)
         await saver.setup()
-        log.info("checkpointer: PostgreSQL（会话可跨重启恢复）")
-        return saver, pool
+        log.info("checkpointer: PostgreSQL（AsyncPostgresSaver，会话可跨重启恢复）")
+        return saver, ck_pool
     except Exception as exc:  # noqa: BLE001
-        from langgraph.checkpoint.memory import MemorySaver
-
-        log.warning("checkpointer 初始化失败，降级为内存版：%s", exc)
+        if ck_pool is not None:
+            with contextlib.suppress(Exception):
+                await ck_pool.close()
+        log.warning("checkpointer 初始化失败，降级为内存版 MemorySaver：%s", exc)
         return MemorySaver(), None
+
+
+# 兼容旧名称引用
+_make_checkpointer = create_checkpointer
 
 
 # @asynccontextmanager
@@ -76,8 +114,9 @@ async def lifespan(app: FastAPI):
     try:
         await init_pool()
 
-        saver, ck_pool = await _make_checkpointer()
+        saver, ck_pool = await create_checkpointer()
 
+        app.state.checkpointer = saver
         app.state.graph = build_graph(
             checkpointer=saver
         )
@@ -112,8 +151,14 @@ app.include_router(doc_api.router)
 
 
 @app.get("/api/health")
-async def health():
-    return {"status": "ok", "model": settings.deepseek_model, "embed": settings.embed_model}
+async def health(request: Request):
+    ck = getattr(request.app.state, "checkpointer", None)
+    return {
+        "status": "ok",
+        "model": settings.deepseek_model,
+        "embed": settings.embed_model,
+        "checkpointer": type(ck).__name__ if ck is not None else "none",
+    }
 
 
 @app.get("/api/graph")
